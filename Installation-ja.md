@@ -1,13 +1,22 @@
-# github-rag-mcp Installation Guide
+# github-rag-mcp インストールガイド
+
+言語: [[English|Installation]] | 日本語
 
 ## Prerequisites
 
-- Cloudflare account (Free plan sufficient)
-- GitHub account with organization access
-- Node.js 18+ and npm
-- wrangler CLI (`npm install -g wrangler`)
+- Cloudflare account
+- 対象 repository に access できる GitHub account
+- Node.js 18+
+- npm
+- Wrangler CLI
 
-## 1. Clone and Install
+Wrangler が未導入なら:
+
+```bash
+npm install -g wrangler
+```
+
+## 1. Clone と dependency install
 
 ```bash
 git clone https://github.com/Liplus-Project/github-rag-mcp.git
@@ -15,233 +24,160 @@ cd github-rag-mcp
 npm install
 ```
 
-## 2. Create Cloudflare Resources
-
-### 2.1 Login to Cloudflare
+## 2. Cloudflare に login
 
 ```bash
 wrangler login
 ```
 
-### 2.2 Create Vectorize Index
+## 3. Cloudflare resource を作成
+
+### 3.1 Vectorize index
 
 ```bash
 wrangler vectorize create github-rag-issues --dimensions 1024 --metric cosine
 ```
 
-### 2.3 Create KV Namespace (if not exists)
+### 3.2 Metadata index
+
+structured filter を使う前に metadata index を作る。
+
+```bash
+wrangler vectorize create-metadata-index github-rag-issues --type string --property-name repo
+wrangler vectorize create-metadata-index github-rag-issues --type string --property-name type
+wrangler vectorize create-metadata-index github-rag-issues --type string --property-name state
+wrangler vectorize create-metadata-index github-rag-issues --type string --property-name milestone
+# label/assignee 展開フィールド (将来の Vectorize OR フィルター対応に備えて格納)
+wrangler vectorize create-metadata-index github-rag-issues --type string --property-name label_0
+wrangler vectorize create-metadata-index github-rag-issues --type string --property-name label_1
+wrangler vectorize create-metadata-index github-rag-issues --type string --property-name label_2
+wrangler vectorize create-metadata-index github-rag-issues --type string --property-name label_3
+wrangler vectorize create-metadata-index github-rag-issues --type string --property-name assignee_0
+wrangler vectorize create-metadata-index github-rag-issues --type string --property-name assignee_1
+```
+
+### 3.3 KV namespace
 
 ```bash
 wrangler kv namespace create OAUTH_KV
 ```
 
-Update `wrangler.toml` with the returned KV namespace ID:
+返された namespace ID を `wrangler.toml` に反映する。
 
-```toml
-[[kv_namespaces]]
-binding = "OAUTH_KV"
-id = "<your-kv-namespace-id>"
-```
+## 4. GitHub App を作成
 
-## 3. Create GitHub App
+OAuth と repository access 用の GitHub App を作成する。
 
-### 3.1 Register the App
-
-1. Go to **GitHub Settings > Developer settings > GitHub Apps > New GitHub App**
-2. Fill in:
+推奨設定:
 
 | Field | Value |
 |---|---|
-| GitHub App name | `<your-app-name>` (e.g. `liplus-rag-mcp`) |
 | Homepage URL | `https://<your-worker>.workers.dev` |
 | Callback URL | `https://<your-worker>.workers.dev/oauth/callback` |
-| Webhook Active | **OFF** (uncheck) |
+| Webhook URL | `https://<your-worker>.workers.dev/webhooks/github` |
+| Webhook active | enabled |
 
-3. Set **Repository permissions** (all Read-only):
-   - Issues
-   - Pull requests
-   - Checks
-   - Commit statuses
-   - Metadata (mandatory, auto-selected)
+推奨 repository permission:
 
-4. Under "Where can this GitHub App be installed?":
-   - **Only on this account** if private use only
-   - **Any account** if installing on an organization
+- Issues: read
+- Pull requests: read
+- Checks: read
+- Commit statuses: read
+- Contents: read
+- Metadata: read
 
-5. Click **Create GitHub App**
+購読 event:
 
-### 3.2 Generate Client Secret
+- Issues
+- Pull requests
+- Push
+- Release
 
-1. On the App settings page, under **Client secrets**, click **Generate a new client secret**
-2. **Copy and save the secret immediately** - it will not be shown again
+追跡したい repository に App を install する。
 
-### 3.3 Note the Client ID
+## 5. Secret を設定
 
-The **Client ID** is shown on the App settings page under "About" (e.g. `Iv23li75gaUIHHDg5qtt`).
+Cloudflare に次の secret を設定する。
 
-### 3.4 Install the App on Your Organization
+- `GITHUB_CLIENT_ID`
+- `GITHUB_CLIENT_SECRET`
+- `GITHUB_TOKEN`
+- `GITHUB_WEBHOOK_SECRET`
 
-If installing on an organization:
+例:
 
-1. Go to **Install App** in the left sidebar of the App settings
-2. Click **Install** next to the target organization
-3. Select **All repositories** or choose specific repositories
-4. Click **Install**
+```bash
+echo "<client-id>" | wrangler secret put GITHUB_CLIENT_ID
+echo "<client-secret>" | wrangler secret put GITHUB_CLIENT_SECRET
+echo "<github-token>" | wrangler secret put GITHUB_TOKEN
+echo "<webhook-secret>" | wrangler secret put GITHUB_WEBHOOK_SECRET
+```
 
-If the App is private and the target is an organization you don't own via the current account:
+## 6. Variable を設定
 
-1. Go to **Advanced** in the App settings
-2. Click **Transfer ownership** and transfer to the target organization
-3. Approve the transfer from the organization owner's account
-4. The App is now org-owned and can be installed on the org directly
+`POLL_REPOS` に comma-separated list で repository を設定する。
 
-## 4. Deploy the Worker
+例:
+
+```toml
+[vars]
+POLL_REPOS = "owner/repo1,owner/repo2"
+```
+
+## 7. Worker を deploy
 
 ```bash
 wrangler deploy
 ```
 
-The Worker URL will be displayed (e.g. `https://github-rag-mcp.liplus.workers.dev`).
+## 8. Deploy 後の確認
 
-## 5. Configure Secrets
+次を確認する。
 
-Set secrets via Cloudflare Dashboard or wrangler CLI.
+- OAuth callback が通る
+- webhook delivery が成功する
+- Cloudflare log に cron run が出る
+- MCP endpoint へ到達できる
 
-### Via Cloudflare Dashboard
+推奨確認フロー:
 
-1. Go to **Cloudflare Dashboard > Workers & Pages > github-rag-mcp > Settings**
-2. Under **Variables and Secrets**, click **+ Add**
-3. Add the following:
+1. Worker URL を開いて OAuth を完了する
+2. 追跡対象 repository の issue を更新する
+3. webhook delivery が Worker に届くことを確認する
+4. search result に反映されることを確認する
 
-| Type | Name | Value |
-|---|---|---|
-| Secret | `GITHUB_CLIENT_ID` | Client ID from step 3.3 |
-| Secret | `GITHUB_CLIENT_SECRET` | Client secret from step 3.2 |
-| Secret | `GITHUB_TOKEN` | GitHub PAT with repo read access |
-| Plain text | `POLL_REPOS` | Comma-separated repos (e.g. `owner/repo1,owner/repo2`) |
+## 9. 後から metadata filtering を有効化した場合の再 index
 
-4. Click **Deploy**
+vector 作成後に metadata index を追加した場合、stored hash を reset して次回 cron で全件 re-embed させる。
 
-### Via wrangler CLI
+Admin endpoint:
 
-```bash
-echo "<client-id>" | wrangler secret put GITHUB_CLIENT_ID
-echo "<client-secret>" | wrangler secret put GITHUB_CLIENT_SECRET
-echo "<github-pat>" | wrangler secret put GITHUB_TOKEN
-echo "owner/repo1,owner/repo2" | wrangler secret put POLL_REPOS
+```text
+POST /admin/reset-hashes?repo=owner/repo
 ```
 
-## 6. Webhook セットアップ
+認証:
 
-Webhook を設定すると、issue/PR/release の変更がリアルタイムでインデックスに反映される。Cron Poller は 1 時間ごとのフォールバックとして引き続き動作する。
-
-### 6.1 Webhook シークレットの生成
-
-ランダムな文字列を生成し、webhook リクエストの署名検証に使用する。
-
-```bash
-openssl rand -hex 32
-```
-
-生成した値を Cloudflare Workers のシークレットとして設定する。
-
-```bash
-echo "<generated-secret>" | wrangler secret put GITHUB_WEBHOOK_SECRET
-```
-
-### 6.2 GitHub App で Webhook を設定（推奨）
-
-GitHub App を使用している場合、App 単位で Webhook を一括設定できる。
-
-1. **GitHub > Settings > Developer settings > GitHub Apps > \<your-app\>**
-2. **General** タブの Webhook セクションで以下を設定:
-
-| Field | Value |
-|---|---|
-| Webhook URL | `https://<your-worker>.workers.dev/webhooks/github` |
-| Webhook secret | 6.1 で生成したシークレット |
-| Active | ✅ チェック |
-
-3. **Permissions & events** タブで以下の権限を設定:
-
-   **Repository permissions:**
-   - **Issues** — Read-only
-   - **Contents** — Read-only（Push / Release イベントの受信に必要）
-
-   **Subscribe to events:**
-   - **Issues** — issue の作成・更新・クローズ
-   - **Pull requests** — PR の作成・更新・マージ
-   - **Push** — ドキュメントファイルの変更検出
-   - **Release** — リリースの公開・更新
-
-4. **Save changes** をクリック
-
-> **Note:** 権限を追加した場合、Organization インストールではオーナーが新しい権限を承認する必要がある。Organization の **Settings > GitHub Apps** で承認リクエストを確認すること。
-
-### 6.3 リポジトリごとに Webhook を登録（代替方式）
-
-> **⚠️ 未検証:** この方式は動作するはずだが、本番環境での検証は行っていない。
-
-GitHub App を使用せず、リポジトリ単位で直接 Webhook を登録する方式。対象リポジトリごとに以下の手順で登録する。
-
-1. **GitHub > リポジトリ > Settings > Webhooks > Add webhook**
-2. 以下を設定:
-
-| Field | Value |
-|---|---|
-| Payload URL | `https://<your-worker>.workers.dev/webhooks/github` |
-| Content type | `application/json` |
-| Secret | 6.1 で生成したシークレット |
-
-3. **Which events would you like to trigger this webhook?** で **Let me select individual events** を選択し、以下を有効にする:
-   - **Issues** — issue の作成・更新・クローズ
-   - **Pull requests** — PR の作成・更新・マージ
-   - **Releases** — リリースの公開・更新
-   - **Pushes** — ドキュメントファイルの変更検出
-
-4. **Active** にチェックが入っていることを確認し、**Add webhook** をクリック
-
-### 6.4 動作確認
-
-Webhook 設定後、対象リポジトリで issue を更新すると、Worker ログにリアルタイムでイベント処理のログが表示される。GitHub App の場合は **Developer settings > GitHub Apps > \<your-app\> > Advanced** で配信履歴を確認できる。
-
-## 7. Verify Deployment
-
-### Check Cron Trigger
-
-Cron Poller は 1 時間ごとのフォールバックとして動作する。デプロイ後:
-
-1. 最大 1 時間で最初の cron 実行が行われる
-2. Cloudflare Dashboard で Worker ログを確認:
-   - **Workers & Pages > github-rag-mcp > Logs > Real-time Logs** を開く
-   - `Polling Liplus-Project/... (initial sync)` のようなメッセージを確認
-
-### Check Webhook
-
-Webhook が正しく設定されている場合、対象リポジトリの **Settings > Webhooks** で最近の配信履歴と応答ステータスを確認できる。
-
-### Check MCP Endpoint
-
-`https://<your-worker>.workers.dev/` にブラウザでアクセスし、応答があることを確認する（OAuth にリダイレクトされる場合がある）。
+- `GITHUB_TOKEN` header に worker secret と同じ `GITHUB_TOKEN` を送る
 
 ## Troubleshooting
 
-### Cron errors: "GITHUB_TOKEN not configured"
+### `GITHUB_TOKEN not configured`
 
-`GITHUB_TOKEN` シークレットが未設定または設定が正しくない。Cloudflare Dashboard でシークレットを再確認する。
+worker secret が未設定、または値が誤っている。
 
-### Cron errors: "POLL_REPOS not configured"
+### `POLL_REPOS not configured`
 
-`POLL_REPOS` 変数が未設定。プレーンテキスト変数として追加する。
+plain-text variable が未設定である。
 
-### GitHub API 401/403 errors
+### GitHub API 401 / 403
 
-PAT の有効期限が切れているか、必要なスコープが不足している。`repo`（プライベートリポジトリ用）または `public_repo`（パブリックリポジトリ用）スコープで新しい PAT を生成する。
+token が失効しているか、必要な scope が不足している。
 
-### OAuth callback errors
+### OAuth callback fails
 
-GitHub App 設定のコールバック URL が `https://<your-worker>.workers.dev/oauth/callback` と完全に一致していることを確認する。
+GitHub App の callback URL が worker 側 URL と完全一致していない。
 
-### Webhook 403 errors
+### Webhook verification fails
 
-`GITHUB_WEBHOOK_SECRET` が正しく設定されていないか、GitHub の Webhook 設定と一致していない。両方の値が同一であることを確認する。
+`GITHUB_WEBHOOK_SECRET` が GitHub App 側設定と一致していない。

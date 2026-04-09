@@ -74,5 +74,6 @@ Cloudflare Workers + Vectorize による、GitHub issue/PR/release/docs のセ�
 
 ## Pages
 
-- [[Installation-ja]]
-- [[Requirements-ja]]
+- Installation: [[EN|Installation]] / [[JA|Installation-ja]]
+- Requirements: [[EN|Requirements]] / [[JA|Requirements-ja]]
+- Memory Philosophy: [[EN|Memory-Philosophy]] / [[JA|Memory-Philosophy-ja]]

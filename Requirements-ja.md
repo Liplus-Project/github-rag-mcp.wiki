@@ -1,342 +1,298 @@
-# github-rag-mcp Requirements Specification
+# github-rag-mcp 要求仕様
+
+言語: [[English|Requirements]] | 日本語
 
 ## Overview
 
-GitHub issue/PR structured search MCP server.
-Provides AI with ambient context about GitHub issue/PR state via semantic and structured search.
+`github-rag-mcp` は GitHub 上の project state を AI agent が検索・取得できるようにする MCP サーバーです。
 
-Counterpart to github-webhook-mcp (push-based notifications).
-Together they give AI a complete view of GitHub project state.
+対象にする artifact:
+
+- issue
+- pull request
+- release
+- repository documentation
+
+このシステムの目標は transcript memory ではなく recoverable project state です。
+
+本プロジェクトは GitHub を shared working memory として扱います。
+
+- issue は要件、未解決事項、タスク状態を保持する
+- pull request は実装、review、CI 状態を保持する
+- docs は固定化された理解を保持する
+- release は出荷済みの節目を保持する
+
+agent が行動するときは、必要な状態の断面を search で引き戻します。
+
+カウンターパート:
+
+- [github-webhook-mcp](https://github.com/Liplus-Project/github-webhook-mcp) は push ベースの awareness を担う
+- `github-rag-mcp` は durable state 上の retrieval を担う
+
+## Principles
+
+### State over complete memory
+
+会話や思考過程を丸ごと保存することは目指さない。
+
+次の正しい行動に必要な state を保存し、取り戻せるようにすることを目指す。
+
+### No unnecessary additions
+
+memory layer は GitHub artifact の意味を変えるような推測や装飾を足さない。
+
+### No loss of required information
+
+memory layer は別 agent や別 session が安全に続きを行うために必要な制約、判断、現在地を落とさない。
+
+### Human-visible memory
+
+source of truth は引き続き人間が読める GitHub artifact にある。retrieval はその上に載る index であり、置き換えではない。
 
 ## Architecture
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│  Cloudflare Workers                                          │
-│                                                              │
-│  ┌───────────┐  ┌──────────────────┐  ┌───────────────┐     │
-│  │ MCP Server│  │ Webhook Receiver │  │ OAuth Provider│     │
-│  │ (tools)   │  │ (real-time)      │  │ (GitHub App)  │     │
-│  └─────┬─────┘  └────────┬─────────┘  └───────────────┘     │
-│        │                 │                                    │
-│        │        ┌────────▼─────────┐  ┌────────────┐        │
-│        │        │ Embedding        │  │ Cron Poller│        │
-│        │        │ Pipeline         │  │ (hourly    │        │
-│        │        │                  │  │  fallback) │        │
-│        │        └────────┬─────────┘  └─────┬──────┘        │
-│        │                 │                  │                │
-│  ┌─────▼─────────────────▼──────────────────▼──────┐        │
-│  │              Durable Object                     │        │
-│  │           (issue/PR state store)                │        │
-│  └─────┬──────────────┬───────────────────────────┘        │
-│        │              │                                      │
-│  ┌─────▼─────┐  ┌────▼──────┐                              │
-│  │ Vectorize │  │Workers AI │                              │
-│  │ (search)  │  │ (BGE-M3)  │                              │
-│  └───────────┘  └───────────┘                              │
-└──────────────────────────────────────────────────────────────┘
-         ▲               ▲                    ▲
-         │ MCP protocol  │ Webhook POST       │ GitHub API
-         │               │                    │
-    Claude Code /   GitHub webhook       GitHub App
-    liplus-desktop  delivery             Installation
+```text
+GitHub webhooks + GitHub API
+            |
+            v
+     Cloudflare Worker
+     + MCP surface
+     + webhook receiver
+     + cron poller
+     + embedding pipeline
+            |
+            +--> Vectorize
+            +--> Durable Object / SQLite
+            +--> Workers AI BGE-M3
 ```
 
 ## Components
 
-### 1. Webhook Receiver
+### 1. MCP Surface
 
-GitHub webhook イベントをリアルタイムで受信し、インデックスを即座に更新する。
-
-対応イベント:
-- `issues` — issue の作成・更新・クローズ
-- `pull_request` — PR の作成・更新・マージ
-- `release` — リリースの公開・更新
-- `push` — ドキュメントファイルの変更検出
-
-セキュリティ:
-- GitHub IP アドレスレンジの検証（`/meta` API エンドポイントから取得）
-- `GITHUB_WEBHOOK_SECRET` による HMAC-SHA256 署名検証
-
-処理フロー:
-1. リクエスト元 IP を GitHub の公開 IP レンジと照合
-2. `X-Hub-Signature-256` ヘッダーで署名を検証
-3. イベントタイプに応じて Embedding Pipeline を呼び出し
-4. Vectorize + Durable Object を更新
-
-### 1a. Cron Poller (Hourly Fallback)
-
-1 時間ごとに Cloudflare Cron Triggers で実行されるフォールバック。Webhook 配信漏れや一時障害時のデータ整合性を保証する。
+worker は HTTP 上で MCP tools を公開する。
 
 Responsibilities:
-- GitHub API から前回ポーリング以降の issue/PR 更新を取得
-- 新規・更新・クローズされた issue/PR を検出
-- Embedding Pipeline を通じてエンベディングを生成
-- Vectorize にベクトルを upsert
-- Durable Object の構造化状態を更新
 
-Polling strategy:
-- GitHub Issues API の `since` パラメータで変更分のみ取得
-- リポジトリごとに `updated_at` の watermark を追跡
-- 初回フルシンクではページネーションを処理
-- 1 ページ目で ETag 条件付きリクエスト（`If-None-Match`）を使用し、変更なしの場合は処理をスキップ
-  - 304 Not Modified で watermark 更新と後続処理をすべてスキップ
-  - アイドル時のポーリングを 3 サブリクエスト（GET watermark + GET API + POST watermark）から 2（GET watermark + GET API with 304）に削減
-  - Cloudflare キャッシュ層をバイパスするため fetch() に `cache: "no-store"` を指定
-  - ETag は Durable Object に watermark と共に格納
+- 認証済み MCP request を受ける
+- semantic retrieval と structured retrieval の tool を公開する
+- downstream agent がそのまま使える形式で state を返す
 
-### 1b. Release Poller
+### 2. Webhook Receiver
 
-Runs as part of the cron poller, after issue/PR polling for each repository.
+webhook receiver は GitHub event を near real time で取り込む。
+
+対象 event family:
+
+- `issues`
+- `pull_request`
+- `release`
+- `push`
 
 Responsibilities:
-- Fetch release updates from GitHub Releases API
-- Detect new and updated releases
-- Generate embeddings for release name + body (release notes)
-- Upsert vectors into Vectorize with release-specific metadata
-- Store structured release data in Durable Object (releases table)
 
-Polling strategy:
-- Use ETag conditional requests (`If-None-Match`) to skip processing when no changes
-  - Same pattern as issue/PR polling (#38)
-  - 304 Not Modified skips all downstream processing
-- Separate watermark namespace: `releases:{repo}` in watermarks table
-- Vector ID format: `{repo}#release-{tag_name}` (no collision with `{repo}#{number}`)
+- `GITHUB_WEBHOOK_SECRET` で署名検証する
+- GitHub source IP を検証する
+- event を embedding pipeline に渡す
+- semantic store と structured store の両方を更新する
 
-### 1c. Documentation Poller
+`push` は `docs/**/*.md` や `README.md` の変更検出に使う。
 
-Runs as part of the cron poller, after release polling for each repository.
+### 3. Cron Poller
+
+cron poller は fallback path である。
 
 Responsibilities:
-- Fetch repository documentation files (`docs/**/*.md` + `README.md`) and index for semantic search
-- Detect new, updated, and deleted documentation files
-- Generate embeddings for file content (path as title, content as body)
-- Upsert vectors into Vectorize with doc-specific metadata
-- Store individual file blob SHAs in Durable Object (docs table) for per-file change detection
-- Remove vectors for deleted files
 
-Change detection strategy:
-- Use Git Trees API (`/repos/{owner}/{repo}/git/trees/{ref}?recursive=1`) to get full file list with blob SHAs in 1 request
-- ETag conditional requests on Trees API (304 Not Modified skips all processing)
-- Compare blob SHAs against stored values to detect per-file changes (Git guarantees SHA = content identity)
-- Fetch changed files via Contents API (`/repos/{owner}/{repo}/contents/{path}`, base64-encoded)
-- Separate watermark namespace: `docs:{repo}` in watermarks table
-- Vector ID format: `{repo}#doc-{path}` (e.g., `owner/repo#doc-docs/0-requirements.md`)
+- webhook 取りこぼしを補償する
+- 新しい repository の backfill を行う
+- issue、pull request、release、docs の変更を再取得する
+- 一時障害後も store を収束させる
 
-### 2. Embedding Pipeline
+現在の deployment では hourly で実行する。
 
-Model: `@cf/baai/bge-m3` (Workers AI)
-- Output: 1024 dimensions (fixed, not configurable)
-- Distance metric: cosine similarity
-- Input: concatenation of issue title + body (truncated to model context limit)
+### 4. Embedding Pipeline
 
-Embedding triggers:
-- New issue/PR created
-- Existing issue/PR body or title updated
-- Skip re-embedding if title+body unchanged (hash comparison)
+embedding model:
 
-Vector metadata (stored alongside embedding in Vectorize):
-- `repo` (string) — repository full name (owner/repo)
-- `number` (number) — issue/PR number (0 for releases and docs)
-- `type` (string) — "issue", "pull_request", "release", or "doc"
-- `state` (string) — "open" or "closed" (releases: "published", docs: "active")
-- `labels` (string) — comma-separated label names (releases/docs: empty)
-- `milestone` (string) — milestone title or empty (releases/docs: empty)
-- `assignees` (string) — comma-separated login names (releases/docs: empty)
-- `updated_at` (string) — ISO 8601 timestamp
-- `tag_name` (string) — release tag name (releases only, empty for others)
-- `doc_path` (string) — file path relative to repo root (docs only, empty for others)
+- `@cf/baai/bge-m3`
 
-### 3. MCP Server
+現行実装:
 
-Protocol: MCP (Model Context Protocol)
-Authentication: OAuth 2.1 via GitHub App (same pattern as github-webhook-mcp)
+- 1024 dimensions
+- cosine similarity
+- issue / release は body hash で変更検出する
+- documentation は blob SHA で変更検出する
 
-#### Tool: `search_issues`
+Responsibilities:
 
-Semantic search combined with structured filters.
+- title + body または path + content から embedding input を作る
+- 安全な場合は unchanged record を skip する
+- vector と metadata を Vectorize に upsert する
+- embedding 失敗時も次回 retry できる状態を保つ
 
-Parameters:
-- `query` (string, required) — natural language search query
-- `repo` (string, optional) — filter by repository (owner/repo)
-- `state` (string, optional) — "open" | "closed" | "all" (default: "all")
-- `labels` (string[], optional) — filter by label names (AND logic)
-- `milestone` (string, optional) — filter by milestone title
-- `assignee` (string, optional) — filter by assignee login
-- `type` (string, optional) — "issue" | "pull_request" | "release" | "doc" | "all" (default: "all")
-- `top_k` (number, optional) — max results (default: 10, max: 50)
+### 5. Vector Store
 
-Returns:
-- Array of matched issues/PRs/releases/docs with: number, title, state, labels, milestone, assignee, score, url, updated_at
-- Releases include: tag_name, prerelease flag
-- Docs include: doc_path
+Vectorize は次の metadata を伴う semantic embedding を保持する。
 
-Flow:
-1. Generate embedding for `query` via Workers AI
-2. Build Vectorize metadata filter from structured params
-3. Query Vectorize with embedding + filter
-4. Return ranked results
+- repository
+- item type
+- state
+- labels（個別スロット label_0..3 + CSV フォールバック）
+- milestone
+- assignees（個別スロット assignee_0..1 + CSV フォールバック）
+- update timestamp
+- release tag name
+- documentation path
 
-#### Tool: `get_issue_context`
+Metadata index（10/10 枠使用）:
 
-Aggregated view of a single issue with related context.
+- Pre-filter 対応: repo, type, state, milestone
+- 将来の pre-filter 用に格納: label_0, label_1, label_2, label_3, assignee_0, assignee_1
 
-Parameters:
-- `repo` (string, required) — repository (owner/repo)
-- `number` (number, required) — issue/PR number
+Vectorize の metadata filter はフィールド間で AND のみサポートし、OR は非対応。`label_0 = "bug" OR label_1 = "bug"` のようなクエリは表現できない。そのため labels / assignees は overfetch + post-filter で recall を改善している。Vectorize が OR または `$in`-across-fields をサポートした時点で、個別フィールドは即座に pre-filter 化可能。
 
-Returns:
-- Issue/PR details (title, body, state, labels, milestone, assignees)
-- Linked PRs (number, title, state, branch)
-- Branch status (name, ahead/behind)
-- Latest CI status (workflow name, conclusion, url)
-- Sub-issues (if parent issue)
-- Related releases (releases published after issue was closed, linking issue to release)
+vector store は semantic retrieval layer であり、canonical state store ではない。
 
-Flow:
-1. Read issue state from Durable Object cache
-2. Fetch related PRs, branch, CI via GitHub API (with caching)
-3. Aggregate and return
+### 6. Structured State Store
 
-#### Tool: `list_recent_activity`
+Durable Object + SQLite は次の structured record を保持する。
 
-Recent changes across tracked repositories.
+- issue / pull request
+- release
+- documentation file state
+- polling watermark
+
+この store は次を支える。
+
+- `get_issue_context`
+- `list_recent_activity`
+- semantic search hit の enrichment
+
+## Retrieval Model
+
+retrieval layer は semantic search と structured filter の両方を支える必要がある。
+
+想定フロー:
+
+1. query の embedding を作る
+2. structured params から Vectorize metadata filter を構築（repo, state, type, milestone は pre-filter）
+3. labels / assignee フィルタ指定時は内部 topK をオーバーフェッチ（requestedTopK × 5, max 50）
+4. embedding + filter で Vectorize を引く
+5. labels（AND ロジック、個別フィールド + CSV）と assignee を post-filter
+6. requestedTopK にトリムして structured context と共に返す
+
+この retrieval layer の目的は keyword match ではなく working state の復元である。
+
+## MCP Tools
+
+### `search_issues`
+
+Purpose:
+
+- issue / pull request / release / documentation を semantic search する
 
 Parameters:
-- `repo` (string, optional) — filter by repository
-- `since` (string, optional) — ISO 8601 timestamp (default: last 24 hours)
-- `limit` (number, optional) — max results (default: 20, max: 100)
+
+- `query` required
+- `repo` optional
+- `state` optional
+- `labels` optional
+- `milestone` optional
+- `assignee` optional
+- `type` optional
+- `top_k` optional
 
 Returns:
-- Array of activity items: type (created/updated/closed), number, title, actor, timestamp, url
-- Includes release activity (type: "release", activity_type: "created")
-- Includes documentation updates (type: "doc", activity_type: "updated")
 
-Flow:
-1. Query Durable Object for issues/PRs with `updated_at >= since`
-2. Sort by updated_at descending
-3. Return with activity type classification
+- repository、type、state、labels、milestone、assignees、URL、score を含む ranked match
 
-### 4. Admin API
+### `get_issue_context`
 
-認証なし公開エンドポイントではなく、`GITHUB_TOKEN` ヘッダーによる認証付き管理用エンドポイント。
+Purpose:
 
-#### `POST /admin/reset-hashes?repo=owner/repo`
+- 単一 issue または pull request の周辺 state を集約する
 
-指定リポジトリの全データを re-embedding 対象にリセットする。次回 cron 実行時に全件が再取得・再 embedding される。
+Returns:
 
-リセット対象:
-- `issues` テーブルの `body_hash` を空文字にリセット（ポーラーがハッシュ不一致を検出して再 embedding）
-- `releases` テーブルの `body_hash` を空文字にリセット（同上）
-- `docs` テーブルの全行を削除（ポーラーが全ファイルを再取得・再 embedding）
-- `watermarks` テーブルから当該リポジトリの全エントリを削除（issues 用 `{repo}`、releases 用 `releases:{repo}`、docs 用 `docs:{repo}`）
-  - watermark 削除により、ETag / `since` パラメータによるスキップが無効化され、ポーラーが全件を再取得する
+- issue / PR details
+- linked PRs
+- branch information
+- CI status
+- sub-issues
+- 推定可能な related releases
 
-認証: `GITHUB_TOKEN` ヘッダーの値が Worker の `GITHUB_TOKEN` シークレットと一致すること。
+### `list_recent_activity`
 
-用途: Vectorize メタデータインデックス作成後の既存ベクトル再 upsert トリガー。
+Purpose:
 
-レスポンス:
-```json
-{
-  "repo": "owner/repo",
-  "issueHashesReset": N,
-  "releaseHashesReset": M,
-  "docsDeleted": K,
-  "watermarksDeleted": W
-}
-```
+- tracked repository 群の recent activity feed を返す
 
-### 5. Authentication
+Returns:
 
-GitHub App (same pattern as github-webhook-mcp):
-- OAuth 2.1 for user authentication
-- Installation ID for repository access
-- Reference: Liplus-Project/github-webhook-mcp implementation
+- created / updated / closed issue / PR activity
+- release publication activity
+- documentation update activity
 
-### 6. Storage
+## Authentication
 
-#### Vectorize Index
+認証は GitHub App + OAuth 2.1 を使う。
 
-- Name: `github-rag-issues`
-- Dimensions: 1024
-- Metric: cosine
-- Metadata indexes: repo, type, state, labels, milestone, assignees
+Requirements:
 
-**前提条件: メタデータインデックスの事前作成が必須**
+- MCP client user を認証する
+- installation 済み repository に access する
+- GitHub API read に token を使う
 
-Vectorize のメタデータフィルタリング（`$eq` など）は、ベクトル挿入前にメタデータインデックスを作成しておく必要がある。
-インデックスなしで upsert されたベクトルはフィルタ対象外となり、構造化フィルタが常に0件を返す。
+## Storage Rules
 
-インデックス作成コマンド（Workers コードからは不可、CLI のみ）:
+### Canonical memory surfaces
 
-```sh
-wrangler vectorize create-metadata-index github-rag-issues --type string --property-name repo
-wrangler vectorize create-metadata-index github-rag-issues --type string --property-name type
-wrangler vectorize create-metadata-index github-rag-issues --type string --property-name state
-wrangler vectorize create-metadata-index github-rag-issues --type string --property-name milestone
-```
+canonical project memory は引き続き GitHub artifact 側にある。
 
-インデックス作成後、既存ベクトルを再 upsert する必要がある。
-admin エンドポイント（`POST /admin/reset-hashes?repo=owner/repo`、`GITHUB_TOKEN` ヘッダー認証）で bodyHash・watermark をリセットすると、次回 cron 実行時に全件が再取得・再 embedding される。
+- issue body と label
+- pull request と review state
+- repository docs
+- releases
 
-参照: https://developers.cloudflare.com/vectorize/reference/metadata-filtering/
+retrieval system はそれらを index する。source of truth を置き換えない。
 
-#### Durable Object (Issue State Store)
+### Update behavior
 
-SQLite-backed structured storage:
-- Issue/PR metadata (number, title, state, labels, milestone, assignees, body hash, timestamps)
-- Release metadata (tag_name, name, prerelease, body hash, timestamps)
-- Documentation metadata (path, blob SHA, timestamps) — per-file change detection via blob SHA comparison
-- Polling watermarks (last polled timestamp per repo; releases use `releases:{repo}` key, docs use `docs:{repo}` key)
-- Used for `get_issue_context`, `list_recent_activity`, and release/doc queries without hitting Vectorize
+- webhook update はできるだけ早く反映する
+- cron は drift を解消する
+- embedding failure は次回 retry 可能でなければならない
+- delete された release や doc は semantic index から削除できなければならない
 
-## Constraints
+## Current Deployment Assumptions
 
-- TypeScript (consistent with webhook-mcp stack)
-- Single repository per deployment in v0.1.0
-- Issue scale: hundreds per repository (Vectorize free tier sufficient)
-- No dependency on github-webhook-mcp
+- TypeScript codebase
+- Cloudflare Workers runtime
+- Vectorize for semantic search
+- Workers AI for embedding generation
+- Durable Object / SQLite for structured state
+- `POLL_REPOS` により 1 deployment で複数 repository を追跡できる
 
-## Platform Limits (Verified)
+## Operational Constraints
 
-| Resource | Free Tier Limit | Expected Usage |
-|---|---|---|
-| Vectorize stored dims | 5,000,000 | ~500 issues x 1024 = 512,000 |
-| Vectorize queried dims/mo | 30,000,000 | ~1000 queries x 1024 x 10 = 10,240,000 |
-| Vectorize metadata filter | $eq, $in, range | Sufficient for all structured filters |
-| Workers AI BGE-M3 | 1,500 req/min, 10K neurons/day | Webhook: on-demand, Poller: ~100 embeddings/day at hourly interval |
-| Cron Triggers | 5/account, min 1min interval | 1 trigger at hourly interval (fallback) |
-| Durable Object SQLite | 10GB/DO | Hundreds of issues = negligible |
+### Worker invocation pressure
 
-### Runtime Constraints
+1 invocation あたりの Workers AI 呼び出しには制限があるため、embedding work は保守的に batch する必要がある。
 
-Free Tier デプロイで発見された運用制約。有料プランへ移行後も設計パターンとして有用。
+### Cron CPU pressure
 
-#### 1. Worker 実行あたりの Workers AI 呼び出し制限
+大きな initial sync は CPU limit を超えうるため、pagination と resumable watermark が必要である。
 
-1回の Worker 実行で大量の `ai.run()` を呼ぶと `Too many API requests by single Worker invocation` エラーが発生する。
+### Durable Object resets
 
-対策: `MAX_EMBEDDINGS_PER_RUN = 50` でバッチ制限（`src/poller.ts`）。制限超過分は空 bodyHash で保存し、次回 cron でリトライ。
+deployment により Durable Object state が reset されることがあるため、webhook と cron の両経路から GitHub を再読して回復できる必要がある。
 
-#### 2. Cron Trigger の CPU 時間制限
+### Retry safety
 
-900+ issue の初回同期で GitHub API 全件取得 + IssueStore upsert だけで CPU 制限超過が発生する。
-
-対策: `MAX_PAGES_PER_RUN = 2`（`PER_PAGE=100` x 2 = 最大200件/回）でページネーション制限（`src/poller.ts`）。制限到達時は最後に取得した issue の `updated_at` を watermark に設定し、次回 cron で続行。
-
-#### 3. デプロイ時の Durable Object リセット
-
-Workers Builds デプロイで DO がリセットされ、watermark（ポーリング進捗）が消失する。結果として初回同期に戻り、上記 1・2 の制限に再度引っかかる。
-
-対策: バッチ制限により数回の cron 実行で自然回復する設計。明示的なリカバリ処理は不要。
-
-#### 4. エンベディング失敗時のリトライ設計
-
-失敗時に bodyHash を保存すると、次回 cron でハッシュ一致により永久にリトライされない構造バグが存在した。
-
-対策: エンベディング失敗時は空文字列の bodyHash を保存し、次回 cron でハッシュ不一致を検出してリトライ（`src/poller.ts`）。
+embedding が失敗した record は incomplete と分かる形で残し、次回 run で retry できるようにする。
 
 ## Future Scope
 
-- Multi-repository cross-search
+- ranking と filtering の改善
+- multi-agent handoff retrieval の改善
+- cross-repository state recovery の改善
