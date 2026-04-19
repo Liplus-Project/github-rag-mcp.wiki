@@ -1,6 +1,6 @@
 # Memory Philosophy
 
-言語: [[English|Memory-Philosophy]] | 日本語
+言語: [English](1-memory-philosophy.md) | 日本語
 
 ## Summary
 

@@ -1,6 +1,6 @@
 # github-rag-mcp 要求仕様
 
-言語: [[English|Requirements]] | 日本語
+言語: [English](0-requirements.md) | 日本語
 
 ## Overview
 
@@ -12,6 +12,7 @@
 - pull request
 - release
 - repository documentation
+- commit diff（削除済みファイルを含む判断履歴）
 
 このシステムの目標は transcript memory ではなく recoverable project state です。
 
@@ -21,6 +22,7 @@
 - pull request は実装、review、CI 状態を保持する
 - docs は固定化された理解を保持する
 - release は出荷済みの節目を保持する
+- commit diff は「その時点でどう判断して何を変えたか」の履歴を保持する（削除済みファイル・非 .md 拡張子を含む）
 
 agent が行動するときは、必要な状態の断面を search で引き戻します。
 
@@ -60,10 +62,12 @@ GitHub webhooks + GitHub API
      + webhook receiver
      + cron poller
      + embedding pipeline
+     + hybrid retrieval (dense + sparse + RRF fusion)
             |
-            +--> Vectorize
-            +--> Durable Object / SQLite
-            +--> Workers AI BGE-M3
+            +--> Vectorize         (dense: BGE-M3 1024d, cosine)
+            +--> D1 FTS5           (sparse: BM25, porter + trigram)
+            +--> Durable Object / SQLite (structured state, watermarks)
+            +--> Workers AI BGE-M3 (embedding generation)
 ```
 
 ## Components
@@ -96,7 +100,7 @@ Responsibilities:
 - event を embedding pipeline に渡す
 - semantic store と structured store の両方を更新する
 
-`push` は `docs/**/*.md` や `README.md` の変更検出に使う。
+`push` はリポジトリ内の全 `.md` ファイルの変更検出に使う。同じ `push` event から per-commit diff も index する（1 commit × N files → N vector、各 vector は commit message + file path + patch を embedding input にする）。これにより削除済みファイルや非 `.md` 拡張子の判断履歴も semantic 検索可能になる。
 
 ### 3. Cron Poller
 
@@ -123,20 +127,25 @@ embedding model:
 - cosine similarity
 - issue / release は body hash で変更検出する
 - documentation は blob SHA で変更検出する
+- commit diff は append-only。一度 index した (commit_sha, file_path) は再計算しない
 
 Responsibilities:
 
 - title + body または path + content から embedding input を作る
 - 安全な場合は unchanged record を skip する
 - vector と metadata を Vectorize に upsert する
+- 同じ content を D1 FTS5 の `search_docs` table にも upsert する（sparse 側同期、tokenizer_kind は type に応じて `nat` / `code` を自動選択）
 - embedding 失敗時も次回 retry できる状態を保つ
+- D1 FTS5 upsert 失敗は Vectorize upsert を無効化しない（次回 reindex で reconcile）
+- commit diff は 1 commit 分の file リストを batch embed（Workers AI の `text: string[]` 対応を利用）し、1 回の Vectorize upsert で N vector を書き込む
+- batch size は `MAX_EMBEDDING_BATCH_SIZE`（既定 20）で上限。これを超える commit は複数 batch call に分割する
 
-### 5. Vector Store
+### 5. Vector Store (Dense)
 
-Vectorize は次の metadata を伴う semantic embedding を保持する。
+Vectorize は hybrid retrieval の dense 側を担う。次の metadata を伴う semantic embedding を保持する。
 
 - repository
-- item type
+- item type（`issue` / `pull_request` / `release` / `doc` / `diff`）
 - state
 - labels（個別スロット label_0..3 + CSV フォールバック）
 - milestone
@@ -144,6 +153,7 @@ Vectorize は次の metadata を伴う semantic embedding を保持する。
 - update timestamp
 - release tag name
 - documentation path
+- commit SHA / file path / file status / commit date / commit author / blob SHA（diff only）
 
 Metadata index（10/10 枠使用）:
 
@@ -154,13 +164,43 @@ Vectorize の metadata filter はフィールド間で AND のみサポートし
 
 vector store は semantic retrieval layer であり、canonical state store ではない。
 
-### 6. Structured State Store
+### 6. Full-Text Index (Sparse, D1 FTS5 / BM25)
+
+D1 の FTS5 virtual table は hybrid retrieval の sparse 側を担う。
+
+採用理由:
+
+- dense-only retrieval はコード識別子、固有名詞、SHA、exact term などの sparse 情報で recall を落とす構造弱点が既知
+- 2026 時点の業界標準では hybrid search が production baseline (reranker は併用例もある別階層)
+- Cloudflare D1 は SQLite FTS5 pre-compiled、BM25 ranking 内蔵、Workers から virtual table として利用可能
+
+Schema 概要:
+
+- `search_docs` — external content table（source of truth、vector_id を primary key）
+- `search_docs_nat_fts` — porter + unicode61 tokenizer の FTS5 virtual table（自然言語: issue / PR / release / doc）
+- `search_docs_code_fts` — trigram tokenizer の FTS5 virtual table（コード / SHA / identifier: diff）
+
+tokenizer 選択:
+
+- `porter` — 自然言語の stem matching に適する
+- `trigram` — SHA prefix、CamelCase、file path などの部分一致に適する
+- tokenizer_kind 列で row をどちらの virtual table に振り分けるか決定
+- content-owner table (`content=search_docs`) + trigger による自動 sync で、delete の fan-out は DELETE FROM search_docs 一発で両 virtual table に伝搬する
+
+vector_id は Vectorize 側と同一（deterministic SHA-256 ベース）で、RRF 合成時に dense hit と sparse hit を追加 round-trip なしで join できる。
+
+Vectorize metadata filter と同じく、`repo` / `type` / `state` / `milestone` は SQL WHERE 句で pre-filter する。
+
+BM25 ranking 関数 `bm25(<fts_table>)` で score を取得する。値が小さいほど good match。RRF 合成では rank に変換する。
+
+### 7. Structured State Store
 
 Durable Object + SQLite は次の structured record を保持する。
 
 - issue / pull request
 - release
 - documentation file state
+- commit diff file state（1 row = 1 file-in-commit）
 - polling watermark
 
 この store は次を支える。
@@ -171,18 +211,42 @@ Durable Object + SQLite は次の structured record を保持する。
 
 ## Retrieval Model
 
-retrieval layer は semantic search と structured filter の両方を支える必要がある。
+retrieval layer は hybrid search（dense + sparse）+ structured filter を支える。
+
+### Hybrid Retrieval (default)
 
 想定フロー:
 
-1. query の embedding を作る
-2. structured params から Vectorize metadata filter を構築（repo, state, type, milestone は pre-filter）
+1. query の embedding を Workers AI BGE-M3 で生成
+2. structured params から Vectorize filter（dense 側）と D1 SQL WHERE（sparse 側）を同時構築（repo, state, type, milestone は pre-filter）
 3. labels / assignee フィルタ指定時は内部 topK をオーバーフェッチ（requestedTopK × 5, max 50）
-4. embedding + filter で Vectorize を引く
-5. labels（AND ロジック、個別フィールド + CSV）と assignee を post-filter
-6. requestedTopK にトリムして structured context と共に返す
+4. dense (Vectorize.query) と sparse (D1 FTS5 MATCH + BM25) を並列実行
+5. 両 ranker の結果を Reciprocal Rank Fusion（RRF、k=60）で合成
+6. 合成後の rank 順に、labels（AND ロジック、個別フィールド + CSV フォールバック）と assignee を post-filter
+7. requestedTopK にトリムして structured context と共に返す
 
-この retrieval layer の目的は keyword match ではなく working state の復元である。
+#### Reciprocal Rank Fusion (RRF)
+
+RRF 公式:
+
+```
+score(d) = sum_over_rankers ( 1 / (k + rank_r(d)) )
+```
+
+- k = 60（Cormack et al. 2009 の canonical 値、Elasticsearch / Vespa / Milvus などの production default）
+- rank_r(d) は ranker r における document d の 1-based rank（その ranker にヒットしていない場合は contribution 0）
+- dense と sparse で score の scale が非互換でも、rank に正規化することで合成可能
+- 片側にしかヒットしない document も部分点を得られる（recall boost）
+
+### 切替オプション
+
+`search_issues` の `fusion` パラメータで retrieval mode を切り替え可能:
+
+- `rrf` (default) — dense + sparse を RRF で合成
+- `dense_only` — Vectorize のみ（debug、semantic 特化クエリ）
+- `sparse_only` — D1 FTS5 BM25 のみ（debug、exact term / identifier クエリ）
+
+この retrieval layer の目的は keyword match ではなく working state の復元である。hybrid 化は、BGE-M3 の semantic 表現が弱い短い識別子・SHA prefix・固有名詞レベルの query における recall を底上げすることにある。
 
 ## MCP Tools
 
@@ -190,7 +254,8 @@ retrieval layer は semantic search と structured filter の両方を支える�
 
 Purpose:
 
-- issue / pull request / release / documentation を semantic search する
+- issue / pull request / release / documentation / commit diff を **hybrid search**（dense + sparse BM25、RRF 合成）で引く
+- `type: "diff"` 指定で判断履歴（削除済みファイル・非 .md 拡張子を含む）を引ける
 
 Parameters:
 
@@ -202,10 +267,13 @@ Parameters:
 - `assignee` optional
 - `type` optional
 - `top_k` optional
+- `fusion` optional — `rrf` (default) / `dense_only` / `sparse_only`
 
 Returns:
 
-- repository、type、state、labels、milestone、assignees、URL、score を含む ranked match
+- repository、type、state、labels、milestone、assignees、URL、RRF fused score を含む ranked match
+- 追加 debug フィールド: `dense_score`、`sparse_score`、`dense_rank`、`sparse_rank`
+- top-level metadata: `fusion`、`dense_candidates`、`sparse_candidates`
 
 ### `get_issue_context`
 
@@ -233,6 +301,7 @@ Returns:
 - created / updated / closed issue / PR activity
 - release publication activity
 - documentation update activity
+- commit diff indexing activity
 
 ## Authentication
 
@@ -254,6 +323,7 @@ canonical project memory は引き続き GitHub artifact 側にある。
 - pull request と review state
 - repository docs
 - releases
+- commit history（diff）
 
 retrieval system はそれらを index する。source of truth を置き換えない。
 
@@ -262,13 +332,15 @@ retrieval system はそれらを index する。source of truth を置き換え�
 - webhook update はできるだけ早く反映する
 - cron は drift を解消する
 - embedding failure は次回 retry 可能でなければならない
-- delete された release や doc は semantic index から削除できなければならない
+- delete された issue / PR / release / doc は semantic index（Vectorize）と sparse index（D1 FTS5）の両方から削除する
+- commit diff は append-only なので delete 経路対象外
 
 ## Current Deployment Assumptions
 
 - TypeScript codebase
 - Cloudflare Workers runtime
-- Vectorize for semantic search
+- Vectorize for dense semantic search（hybrid retrieval の dense 側）
+- Cloudflare D1 for FTS5 BM25 sparse search（hybrid retrieval の sparse 側、migration 経由でスキーマ管理）
 - Workers AI for embedding generation
 - Durable Object / SQLite for structured state
 - `POLL_REPOS` により 1 deployment で複数 repository を追跡できる
@@ -286,6 +358,10 @@ retrieval system はそれらを index する。source of truth を置き換え�
 ### Durable Object resets
 
 deployment により Durable Object state が reset されることがあるため、webhook と cron の両経路から GitHub を再読して回復できる必要がある。
+
+### Free-tier hard stop（D1 / Vectorize / Workers AI）
+
+Workers AI Free（10,000 Neurons/day）、D1 Free、Vectorize Free はいずれも daily / monthly limit 超過で `operations will fail with an error` の hard stop 規約。overage billing は Paid plan 契約時のみ発生する。AI Search（managed）採用しないため AI Search 固有の hard stop 不確実性はスコープ外。
 
 ### Retry safety
 
