@@ -1,6 +1,6 @@
 **github-rag-mcp**
 
 - [[Home]]
-- Installation: [[EN|Installation]] / [[JA|Installation-ja]]
-- Requirements: [[EN|Requirements]] / [[JA|Requirements-ja]]
-- Memory Philosophy: [[EN|Memory-Philosophy]] / [[JA|Memory-Philosophy-ja]]
+- Installation: [[EN|installation]] / [[JA|installation.ja]]
+- Requirements: [[EN|0-requirements]] / [[JA|0-requirements.ja]]
+- Memory Philosophy: [[EN|1-memory-philosophy]] / [[JA|1-memory-philosophy.ja]]
