@@ -114,7 +114,13 @@ Responsibilities:
 - refresh changed issues, pull requests, releases, docs, issue/PR comments, and commit diffs
 - keep the stores converged even after transient failures
 
-The poller runs hourly in the current deployment.
+The poller runs hourly in the current deployment, split across three cron triggers so each invocation gets its own Cloudflare Workers subrequest budget. Each upsert fans out to Store DO + Vectorize + D1 FTS + AI embed (up to four internal subrequests), so even the comments + diffs combination overshoots the per-Worker ceiling on busy repositories; the heavy surfaces run one-per-cron, staggered by 15 minutes:
+
+- **`0 * * * *` (light)** — issues, pull requests, releases, docs
+- **`15 * * * *` (comments)** — issue / PR comments only
+- **`30 * * * *` (diffs)** — commit diffs only
+
+Dispatch is performed inside `handleScheduled` by inspecting `controller.cron`. Unknown cron expressions fall through to a no-op log to prevent silent regressions when triggers are added later.
 
 The commit-diff poller runs in two phases:
 
@@ -274,13 +280,13 @@ Cost estimate:
 
 ### Fusion mode toggle
 
-`search_issues` accepts a `fusion` parameter:
+`search` accepts a `fusion` parameter:
 
 - `rrf` (default) — combine dense and sparse via RRF.
 - `dense_only` — query Vectorize only (debugging, semantic-heavy queries).
 - `sparse_only` — query D1 FTS5 BM25 only (debugging, exact-term / identifier queries).
 
-`search_issues` also accepts a `rerank` parameter:
+`search` also accepts a `rerank` parameter:
 
 - `true` (default) — re-score the RRF-fused candidates with bge-reranker-base.
 - `false` — skip rerank (faster, no Workers AI rerank cost; recommended for short-identifier queries where lexical match is already decisive, or for debugging).
@@ -289,7 +295,7 @@ The retrieval layer is intended to recover working state, not merely keyword mat
 
 ## MCP Tools
 
-### `search_issues`
+### `search`
 
 Purpose:
 
