@@ -190,6 +190,108 @@ Authentication:
 
 - send the same `GITHUB_TOKEN` value in the `GITHUB_TOKEN` header
 
+## 10. Replay a commit-diff period (gap backfill)
+
+If commit diffs are missing for a period — an older poller version dropped them, or a commit keeps failing and holds the watermark — rewind the diff poller watermark. The next `:30` cron re-covers the period from `since`, walking it oldest-first without skipping.
+
+Admin endpoint:
+
+```text
+POST /admin/diff-watermark?repo=owner/repo&since=2026-07-06T00:00:00Z
+```
+
+Parameters:
+
+- `repo` — `owner/repo`, must be listed in `POLL_REPOS`
+- `since` — any parseable timestamp; stored as the watermark the next run resumes from
+- `phase` — `forward` (default) rewinds `diffs:{repo}`; `backfill` moves `diffs_backfill:{repo}` (used to release a stalled historical walk)
+
+Authentication:
+
+- send the same `GITHUB_TOKEN` value in the `GITHUB_TOKEN` header
+
+Operational notes:
+
+- catch-up rate is 5 commits per repo per cron run (~120 commits/day at the hourly `:30` trigger), so a multi-week gap takes several days to drain
+- new commits are unaffected while a replay is in flight: the webhook path indexes them in real time
+- upserts are idempotent on `(repo, commit_sha, file_path)`, so re-covering an already-indexed period is safe
+- verify progress with the `{repo} diffs: forward [...]` line in the worker logs, or by searching `type: "diff"` for the period
+
+## 11. Re-segment the full-text index after applying migration 0006
+
+Migration `0006_fts5_segmented_nat_index.sql` adds the `content_fts` column and seeds it with a copy of the raw content. The actual word segmentation only exists in JavaScript (`Intl.Segmenter`), so rows indexed before the migration stay unsegmented until this endpoint walks them. Until it finishes, Japanese phrase queries keep returning zero sparse candidates for those rows.
+
+Run it once after applying the migration. Rows indexed after the deploy are already segmented by the ingest path.
+
+Order the upgrade as **apply migration → deploy the worker → run this backfill**. Between the migration and the deploy, the still-running previous version writes no `content_fts`, so rows it indexes in that window land in the v3 index as empty text; the backfill rewrites them from the raw `content`, so the window heals itself. The reverse order does not work: a worker deployed before the migration hits `no such column: content_fts` on every upsert.
+
+Admin endpoint:
+
+```text
+POST /admin/backfill-fts-segments
+```
+
+Parameters:
+
+- `repo` — optional `owner/repo` filter; omit to walk every repository
+- `cursor` — `rowid` to resume from (default `0`); pass back the `nextCursor` of the previous response
+- `limit` — rows per call, `1..200` (default `50`)
+
+Authentication:
+
+- send the same `GITHUB_TOKEN` value in the `GITHUB_TOKEN` header
+
+Response:
+
+```json
+{ "repo": null, "cursor": 0, "limit": 50, "scanned": 50, "updated": 41, "nextCursor": 812, "done": false }
+```
+
+Operational notes:
+
+- call it repeatedly, feeding `nextCursor` back in, until `done` is `true`
+- safe to restart from `cursor=0` at any point: a row whose segmentation already matches is skipped without a write, so a re-run of a finished backfill reports `updated: 0`
+- each call issues at most two D1 operations, so an interrupted run never leaves a half-written batch
+- verify with a Japanese phrase query in `fusion: "sparse_only"` mode — `sparse_candidates` should be non-zero
+
+## 12. Index a wiki without waiting for the cron
+
+The `:45` wiki cron walks a bounded number of pages per run and resumes from a stored cursor, so a deep wiki reaches full coverage in ceil(pages / 20) hours. Use this endpoint when that is too slow — a freshly connected repository, a bulk wiki import, or a coverage repair after a poller fix.
+
+Admin endpoint:
+
+```text
+POST /admin/backfill-wiki?repo=owner/repo
+```
+
+Parameters:
+
+- `repo` — `owner/repo`, must be listed in `POLL_REPOS`
+- `limit` — raw-content fetch attempts per call, `1..40` (default `20`)
+- `cursor` — page slug to resume after; omit to continue from the stored cursor, or pass empty (`cursor=`) to restart from the head of the enumeration (which restarts the lap there too)
+
+Authentication:
+
+- send the same `GITHUB_TOKEN` value in the `GITHUB_TOKEN` header
+
+Response:
+
+```json
+{ "repo": "owner/repo", "pages": 77, "fetches": 20, "visited": 20, "embedded": 18,
+  "skipped": 2, "failed": 0, "removed": 3, "orphansDeferred": 5,
+  "startCursor": "", "nextCursor": "current-architecture-as-concession",
+  "lapAnchor": "", "wrapped": false, "enumerated": true, "done": false }
+```
+
+Operational notes:
+
+- call it repeatedly until `done` is `true`; it shares the cron's cursor, so the two advance one another rather than fighting
+- `done` (= `wrapped`) means the cursor completed a lap of the enumeration, not that one call covered every page. A wiki with more `pages` than `limit` cannot finish in one call; the lap closes after `ceil(pages / limit)` calls — 4 for a 77-page wiki at the default `limit=20` (issue #188)
+- `lapAnchor` is the slug the current lap started after (`""` = the head of the enumeration). The lap runs from the page after the anchor around to the anchor itself, so `lapAnchor` plus `nextCursor` shows how far the lap has come
+- `enumerated: false` means the `/wiki/_pages` scrape failed — nothing was indexed and, deliberately, nothing was reaped; retry rather than treating it as an empty wiki
+- `orphansDeferred` counts pages still to be reaped past the per-run cap; keep calling until it reaches 0
+- verify coverage by comparing `search_docs` rows (`type = 'wiki_doc'`) against the page list at `https://github.com/{repo}/wiki/_pages`
+
 ## Troubleshooting
 
 ### `GITHUB_TOKEN not configured`

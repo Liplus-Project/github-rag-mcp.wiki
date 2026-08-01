@@ -190,6 +190,108 @@ POST /admin/reset-hashes?repo=owner/repo
 
 - `GITHUB_TOKEN` header に worker secret と同じ `GITHUB_TOKEN` を送る
 
+## 10. commit diff の欠損期間を再走査する（gap backfill）
+
+ある期間の commit diff が欠けている場合（旧版 poller が取りこぼした、あるいは特定 commit が失敗し続けて watermark が止まっている場合）、diff poller の watermark を巻き戻す。次回 `:30` cron が `since` 以降を古い側から順に、取りこぼしなく再走査する。
+
+Admin endpoint:
+
+```text
+POST /admin/diff-watermark?repo=owner/repo&since=2026-07-06T00:00:00Z
+```
+
+パラメータ:
+
+- `repo` — `owner/repo` 形式。`POLL_REPOS` に含まれている必要がある
+- `since` — 解釈可能な timestamp。次回 run の再開位置として watermark に格納される
+- `phase` — `forward`（既定）は `diffs:{repo}` を巻き戻す。`backfill` は `diffs_backfill:{repo}` を移動する（履歴遡行が止まった時の解除用）
+
+認証:
+
+- `GITHUB_TOKEN` header に worker secret と同じ `GITHUB_TOKEN` を送る
+
+運用上の注意:
+
+- 追いつき速度は 1 repo あたり 1 run 5 commits（毎時 `:30` なので約 120 commits/日）。数週間分の欠損は数日かかる
+- 再走査中も新規 commit は影響を受けない（webhook 経路が即時 index する）
+- upsert は `(repo, commit_sha, file_path)` で idempotent なので、index 済み期間を再走査しても安全
+- 進捗は worker log の `{repo} diffs: forward [...]` 行、または該当期間を `type: "diff"` で検索して確認する
+
+## 11. migration 0006 適用後に full-text index を再分かち書きする
+
+migration `0006_fts5_segmented_nat_index.sql` は `content_fts` 列を追加し、生本文のコピーで初期化する。実際の分かち書きは JavaScript（`Intl.Segmenter`）にしか存在しないため、migration より前に索引された row はこの endpoint が走るまで未分割のまま残る。それまでの間、該当 row に対する日本語の句クエリは sparse 候補が 0 件のままになる。
+
+migration 適用後に一度だけ実行する。deploy 以降に索引された row は取り込み経路が既に分かち書き済みで書いている。
+
+順序は **migration 適用 → worker deploy → この backfill** とする。migration から deploy までの間、稼働中の旧版は `content_fts` を書かないため、その窓で索引された row は v3 index に空テキストとして入る。backfill が生の `content` から書き直すので、この窓は自己修復する。逆順は成立しない。migration 前に deploy した worker は upsert のたびに `no such column: content_fts` で落ちる。
+
+Admin endpoint:
+
+```text
+POST /admin/backfill-fts-segments
+```
+
+パラメータ:
+
+- `repo` — 任意の `owner/repo` filter。省略すると全 repository を走査する
+- `cursor` — 再開位置の `rowid`（既定 `0`）。前回 response の `nextCursor` をそのまま渡す
+- `limit` — 1 回あたりの row 数、`1..200`（既定 `50`）
+
+認証:
+
+- `GITHUB_TOKEN` header に worker secret と同じ `GITHUB_TOKEN` を送る
+
+Response:
+
+```json
+{ "repo": null, "cursor": 0, "limit": 50, "scanned": 50, "updated": 41, "nextCursor": 812, "done": false }
+```
+
+運用上の注意:
+
+- `nextCursor` を渡し直しながら `done` が `true` になるまで繰り返し呼ぶ
+- どの時点でも `cursor=0` から再実行してよい。分かち書きが既に一致する row は書き込まず skip するため、完了済みの backfill を再実行すると `updated: 0` になる
+- 1 回の呼び出しで発行する D1 操作は最大 2 回なので、中断しても batch が中途半端に書き込まれた状態は残らない
+- 確認は `fusion: "sparse_only"` で日本語の句クエリを投げ、`sparse_candidates` が 0 でないことを見る
+
+## 12. cron を待たずに wiki を索引する
+
+`:45` の wiki cron は 1 run あたりの page 数に上限があり、保存した cursor から再開する。したがって深い wiki が全体をカバーするまで ceil(pages / 20) 時間かかる。それでは遅い場合にこの endpoint を使う — repository を繋いだ直後、wiki を一括投入した直後、poller 修正後のカバレッジ復旧など。
+
+Admin endpoint:
+
+```text
+POST /admin/backfill-wiki?repo=owner/repo
+```
+
+パラメータ:
+
+- `repo` — `owner/repo`。`POLL_REPOS` に載っている必要がある
+- `limit` — 1 回の呼び出しで許す raw content の fetch 試行数、`1..40`（既定 `20`）
+- `cursor` — この slug の次から再開する。省略すると保存済み cursor の続きから。空（`cursor=`）を渡すと列挙の先頭からやり直す（周回の起点もそこに戻る）
+
+認証:
+
+- `GITHUB_TOKEN` ヘッダに worker secret と同じ値を送る
+
+レスポンス:
+
+```json
+{ "repo": "owner/repo", "pages": 77, "fetches": 20, "visited": 20, "embedded": 18,
+  "skipped": 2, "failed": 0, "removed": 3, "orphansDeferred": 5,
+  "startCursor": "", "nextCursor": "current-architecture-as-concession",
+  "lapAnchor": "", "wrapped": false, "enumerated": true, "done": false }
+```
+
+運用上の注意:
+
+- `done` が `true` になるまで繰り返し呼ぶ。cron と cursor を共有するので、互いに前進させ合う（競合しない）
+- `done`（= `wrapped`）は「cursor が列挙を一周した」という意味で、1 回の呼び出しで全 page を踏破したという意味ではない。`pages` が `limit` を超える wiki では 1 回で `true` にはならず、`ceil(pages / limit)` 回で成立する。77 page を既定 `limit=20` で回すなら 4 回（issue #188）
+- `lapAnchor` は現在の周回の起点 slug（`""` は列挙の先頭）。周回は `lapAnchor` の次の page から始まり、`lapAnchor` に戻ってきた時点で閉じる。`nextCursor` と併せて見れば途中経過が分かる
+- `enumerated: false` は `/wiki/_pages` の scrape が失敗したという意味。何も索引せず、意図的に何も削除していない。空の wiki と解釈せず再試行すること
+- `orphansDeferred` は per-run cap を超えて削除待ちの page 数。0 になるまで呼び続ける
+- カバレッジの確認は `search_docs` の `type = 'wiki_doc'` 行と `https://github.com/{repo}/wiki/_pages` の page 一覧を突き合わせる
+
 ## Troubleshooting
 
 ### `GITHUB_TOKEN not configured`
