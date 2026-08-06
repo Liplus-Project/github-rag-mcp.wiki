@@ -94,6 +94,41 @@ params の静的ミラーから応答する（起動時を auth/network なし�
 enum から `wiki_doc` が抜けたまま気付けず、Worker は受け付けるのにクライアント側で
 値が弾かれていた（gh#181）。
 
+#### プロトコル版 2026-07-28、単レーン
+
+Worker が提供する MCP プロトコル版は **2026-07-28 のみ**。2025 系の互換レーンは
+持たない。この版が要求するリクエスト毎の `_meta` envelope を欠くリクエスト
+（2025 系の `initialize` ハンドシェイクを含む）は、endpoint が提供する唯一の版を
+名指しした unsupported-protocol-version エラーで返る。SDK は旧版向けの
+ステートレスなフォールバックを用意しているが、意図して有効化していない（gh#224）。
+
+理由はフォールバックが技術的に誤りだからではなく、保守されないフォールバックが
+死にコード化するからである。畳む条件は観測可能（旧レーンへの到達がゼロになる）だが、
+観測しに行く者がいない。破断はコードではなく別チャネル、すなわち minor リリースと
+README 注意書きで吸収する。
+
+ステートレス化の帰結:
+
+- セッションが無い。各リクエストはそのリクエスト専用に組み立てたサーバー
+  インスタンスが処理する。セッション ID から解決するものは無く、`mcp-session-id`
+  も発行しない。
+- ユーザー同一性は、処理中のリクエストが持つ OAuth props から取る。インスタンスの
+  フィールドではなく、ハンドラのリクエスト毎 auth context 経由で読む。
+- かつて MCP を提供していた Durable Object（`RagMcpAgent` / `RagMcpAgentV2`）は
+  経路から外れた。過去の migration が名指しするクラスはスクリプト内に存在せねば
+  ならないという Cloudflare の制約のため、退役スタブとして export だけ残す。撤去には
+  `deleted_classes` migration が要る。実データを保持する `IssueStore` は無変更。
+
+この版は本 repository の 2 成果物のあいだの私的な契約である。Worker へ到達する経路は
+npx ブリッジ（`mcp-server/`）だけ——`server.json` は stdio トランスポートしか宣言
+していない——ため、第三者クライアントが版を交渉することはなく、ブリッジ側は探索せず
+版を pin する。ブリッジが Claude Desktop に向ける面は SDK v1 / 2025 系のまま。
+そちらの移行は別 issue（gh#228）。
+
+Worker は全員共有の 1 デプロイ、ブリッジは利用者ごとであるため、切替は非対称になる。
+Worker は一斉に飛び、ブリッジはホストプロセスの再起動でようやく追随する。版を固定して
+いる利用者は再起動しても復旧しない。この層の切り捨ては明示的に受け入れる。
+
 ### 2. Webhook Receiver
 
 webhook receiver は GitHub event を near real time で取り込む。
@@ -471,7 +506,13 @@ Returns:
 - repository、type、state、labels、milestone、assignees、URL、RRF fused score を含む ranked match
 - 追加 debug フィールド: `dense_score`、`sparse_score`、`dense_rank`、`sparse_rank`、`rerank_score`（rerank 無効時または fallback 時は null）
 - 同一実体の他の行を吸収した結果には `same_entity`（Entity Aggregation 参照）。`top_k` は行数ではなく実体数で数える
-- top-level metadata: `fusion`、`dense_candidates`、`sparse_candidates`、`rerank_requested`、`rerank_applied`
+- top-level metadata: `fusion`、`dense_candidates`、`sparse_candidates`、`rerank_requested`、`rerank_applied`、`filters_unmatched`
+
+**フィルタ不成立（`filters_unmatched`）.** `repo` はフルスラッグ（`owner/repo`）の完全一致である——dense 側は Vectorize metadata の `$eq`、sparse 側は `d.repo = ?`。短いリポジトリ名を渡すと1行にもマッチせず、返るレスポンスは「本当にヒットが無かった」場合と同じ形になる。`filters_unmatched` がこの2つを分ける: search mode では常に存在し、`[]` は適用した全フィルタが空でない母集合を選べたこと（つまり `count: 0` は真にヒットゼロ）を意味し、名前が載っていればそのフィルタの母集合が空、すなわち誤っているのはクエリではなくフィルタの値である。
+
+区別にフィールドを割く理由は、エージェンティックな多段検索が silent zero のコストを反転させるからである。単発検索ならゼロは呼び出し側が見に行く行き止まりだが、検索ループの中では「この角度には何も無かった」という正常な中間結果として消費されて次へ回る。フィルタ不成立が表に出ないまま、クエリ予算を1回分、偽陰性に使って終わる。
+
+判定は存在確認クエリ（`SELECT 1 FROM search_docs WHERE repo = ? LIMIT 1`）で、候補集合が空のときだけ走る——候補が1件でもあればフィルタが成立した証拠なので、追加の読みが hot path に乗ることはない。プローブ自体が失敗した場合は「観測していない不成立」を主張せず、何も報告しない。プローブ対象は `repo` のみ: もっともらしく見える誤値（フルスラッグに対する短いリポジトリ名）が存在するのはこのフィルタだからである。短い名前からフルスラッグへの自動解決は意図的に非スコープ——複数リポジトリにマッチする名前の曖昧解決を設計する必要がある。
 
 **scan mode（query 空）.** Vectorize / FTS5 / reranker を経由せず、structured store の recency endpoint から集約する。`since` / `until` は store 側へ push down されるので、窓に行があれば、その窓がどれだけ古くても返る。`since` 省略時の既定は `until` の 7 日前（`until` も省略時は現在の 7 日前）。`until` だけ指定した問い合わせが「下限が上限より新しい空窓」に潰れないための既定である。
 
