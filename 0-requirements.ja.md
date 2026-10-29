@@ -106,9 +106,10 @@ README 注意書きで吸収する。
 - ユーザー同一性は、処理中のリクエストが持つ OAuth props から取る。インスタンスの
   フィールドではなく、ハンドラのリクエスト毎 auth context 経由で読む。
 - かつて MCP を提供していた Durable Object（`RagMcpAgent` / `RagMcpAgentV2`）は
-  経路から外れた。過去の migration が名指しするクラスはスクリプト内に存在せねば
-  ならないという Cloudflare の制約のため、退役スタブとして export だけ残す。撤去には
-  `deleted_classes` migration が要る。`IssueStore` は実データを保持し、#259 では独立 memory table を追加する。
+  経路から外れた。バインディング（`MCP_OBJECT`）とクラスは撤去し、`v3` の
+  `deleted_classes` migration（#230）でクラスを削除した。保存済みインスタンスも
+  併せて削除される。Worker が export する Durable Object クラスは実データを保持する
+  `IssueStore` だけであり、#259 では独立 memory table を追加する。
 
 この版は本 repository の 2 成果物のあいだの私的な契約である。Worker へ到達する経路は
 npx ブリッジ（`mcp-server/`）だけ——`server.json` は stdio トランスポートしか宣言
@@ -140,7 +141,7 @@ Responsibilities:
 
 `push` はリポジトリ内の全 `.md` ファイルの変更検出に使う。同じ `push` event から per-commit diff も index する（1 commit × N files → N vector、各 vector は commit message + file path + patch を embedding input にする）。これにより削除済みファイルや非 `.md` 拡張子の判断履歴も semantic 検索可能になる。
 
-**`push` 経路の doc 削除**は cron reap と同じ 3 面を teardown する — Vectorize / D1 FTS5 / structured store — それぞれ独立に実行するので、1 面の失敗が他を取り残すことはない（issue #206）。graph edge を teardown しないのも cron reap と同じ理由で、doc vector ID が `doc_edges` の端点になりえないため。cron reap と違い per-run の削除枠は持たない。push payload が自分の削除件数を持っており、蓄積した backlog ではなく event で上限が決まるからである。レスポンスの `deleted` は 3 面すべてが落ちた doc を数えるので、`removed - deleted` が部分失敗の件数として delivery log から読める。cron reap 側の counter は代わりに**試行数**を数えるが、あちらではその counter が ETag hold を制御する budget counter を兼ねているためである。
+**`push` 経路の doc 削除**は cron reap と同じ 3 面を teardown する — Vectorize / D1 FTS5 / structured store — それぞれ独立に実行するので、1 面の失敗が他を取り残すことはない（issue #206）。store record は最後に、他の 2 面が落ちたときだけ消す。record が残っていれば doc は cron reap の候補に残るので、部分失敗は次の cron run が片付け、残った行が取り残されることはない（issue #282）。graph edge を teardown しないのも cron reap と同じ理由で、doc vector ID が `doc_edges` の端点になりえないため。cron reap と違い per-run の削除枠は持たない。push payload が自分の削除件数を持っており、蓄積した backlog ではなく event で上限が決まるからである。レスポンスの `deleted` は 3 面すべてが落ちた doc を数えるので、`removed - deleted` が部分失敗の件数として delivery log から読める。cron reap 側の counter は代わりに**試行数**を数えるが、あちらではその counter が ETag hold を制御する budget counter を兼ねているためである。
 
 ### 3. Cron Poller
 
@@ -195,9 +196,9 @@ file 予算は 1 commit を複数 run に分割しうる。間引きはしない
 
 トレードオフは liveness で、毎回失敗し続ける commit はその phase の watermark を止める。run log に境界 commit の SHA が出るほか、`POST /admin/diff-watermark`（installation guide 参照）で watermark を手動で移動できる。旧版 poller が取りこぼした期間を再走査させる経路も同じ endpoint。
 
-docs poller は `If-None-Match` 付きの条件付きリクエストで repository tree を読み、保存済みの doc record と差分を取る。blob SHA が動いた entry は re-embed し、store にあって tree に無い entry は削除する。**削除は 3 面を teardown する** — Vectorize / D1 FTS5 / structured store — それぞれ独立に実行するので、Vectorize の失敗が実際に retrieval される D1 行を取り残すことはない。wiki 側の 4 面に対してここが 3 面なのは、doc vector ID が `doc_edges` の端点になりえないため。`indexWikiEdges` が唯一の writer であり、src 側も算出される dst 側も wiki vector ID になる。この不変条件が変わったら、ここに edge の teardown を足すこと（issue #203）。なお削除が届くのは現行の vector ID 世代だけで、移行前世代は構造上到達できず、別経路で掃除する（Vector Store の「移行前世代」を参照）。
+docs poller は `If-None-Match` 付きの条件付きリクエストで repository tree を読み、保存済みの doc record と差分を取る。blob SHA が動いた entry は re-embed し、store にあって tree に無い entry は削除する。**削除は 3 面を teardown する** — Vectorize / D1 FTS5 / structured store — それぞれ独立に実行するので、Vectorize の失敗が実際に retrieval される D1 行を取り残すことはない。store record は最後に、他の面がすべて落ちたときだけ消す。reap は候補を store から読むので、他の面に行が残ったまま record を消すとその行は二度と回収されず、削除済みの doc が検索に出続けていた（issue #282）。wiki の reap も同じ規則に従う。書き込み側も同様で、FTS5 の upsert が失敗したら doc / wiki の upsert 全体を失敗にする。store は古い版を保持し、次の poll がその page をやり直す。wiki 側の 4 面に対してここが 3 面なのは、doc vector ID が `doc_edges` の端点になりえないため。`indexWikiEdges` が唯一の writer であり、src 側も算出される dst 側も wiki vector ID になる。この不変条件が変わったら、ここに edge の teardown を足すこと（issue #203）。なお削除が届くのは現行の vector ID 世代だけで、移行前世代は構造上到達できず、別経路で掃除する（Vector Store の「移行前世代」を参照）。
 
-**削除の枠.** 削除は 1 repo 1 run あたり `MAX_DOC_DELETIONS_PER_REPO_PER_RUN`（既定 5）で cap する。wiki の削除と同じ guard で、1 件あたり 3 subrequest かかるため、大量削除に対して上限なく回すと light cron の invocation 予算を単独で食い潰し、後ろに並ぶ repo を飢えさせうる — 1 つの PR が `.md` を 66 件削除すれば、その全件が 1 run に集中する。削除済み doc の store 行は消えるので残りの集合は縮む一方であり、drain は単調。したがってこの surface にはやり残しの経路が 3 本あり、**どれが効いても tree ETag は据え置く**（上記「ETag の据え置き」に従う）: fetch 枠は未処理の変更 doc を残し（issue #149）、削除枠は未削除の doc を残し（issue #203）、embed 失敗は store 行が古い `blobSha` を保持したままの doc を残す（issue #211）。
+**削除の枠.** 削除は 1 repo 1 run あたり `MAX_DOC_DELETIONS_PER_REPO_PER_RUN`（既定 5）で cap する。wiki の削除と同じ guard で、1 件あたり 3 subrequest かかるため、大量削除に対して上限なく回すと light cron の invocation 予算を単独で食い潰し、後ろに並ぶ repo を飢えさせうる — 1 つの PR が `.md` を 66 件削除すれば、その全件が 1 run に集中する。削除済み doc の store 行は消えるので残りの集合は縮む一方であり、drain は単調。したがってこの surface にはやり残しの経路が 4 本あり、**どれが効いても tree ETag は据え置く**（上記「ETag の据え置き」に従う）: fetch 枠は未処理の変更 doc を残し（issue #149）、削除枠は未削除の doc を残し（issue #203）、embed 失敗は store 行が古い `blobSha` を保持したままの doc を残し（issue #211）、削除の部分失敗は store record を残した削除済み doc を残す（issue #282）。
 
 docs / releases のどちらの loop も、自前の embedding cap を持たない。両者の fan-out cap（各 10）が `MAX_EMBEDDINGS_PER_RUN` = 50 より小さく、embed 件数を構造的に抑えているため、かつて置かれていた guard は到達不能だった。到達不能な分岐は「それも ETag の据え置きを負うべきか」を読み手が判断できない状態を残し、issue #211 の穴が欠陥ではなく曖昧さとして読めてしまう原因になっていた。**この定数関係はテストで検証している**——各 cap の位置のコメントに委ねてはいない。この repo の fan-out cap は実際に調整される（issue #134 は comment fetch cap を 30 から 10 に下げた）ので、50 より上に引き上げた時に、その面の embed 上限が黙って消えてしまうからである。assertion が落ちることは「新しい cap が誤り」という判定ではない。その loop に embedding guard を戻し、見送った項目が ETag を据え置けるよう、その loop の ETag 据え置き条件に組み込む必要がある、という意味である。
 
@@ -355,8 +356,7 @@ Durable Object + SQLite は次の structured record を保持する。
 
 この store は次を支える。
 
-- `get_issue_context`
-- `list_recent_activity`
+- `search` の時系列 activity scan（query が空または省略された場合）
 - semantic search hit の enrichment
 
 **recency window.** `/recent*` 系 endpoint は、各 surface 自身の timestamp 列（`updated_at` / `published_at` / `commit_date`）に対する半開区間 `[since, until)` を新しい順・最大 `limit` 件で読む。両端とも SQL の条件である。`until` を返り値側で後置フィルタすると古い窓に到達できない——cap が先に最新側を取り、フィルタがそれを全部落とすため、数千行ある窓でも 0 件に見える（issue #194）。endpoint あたりの cap は subrequest / D1 読み取り予算の境界として維持するが、これは「窓を置き換える」ものではなく「窓の中を打ち切る」ものになった。
@@ -418,6 +418,7 @@ score(d) = sum_over_rankers ( 1 / (k + rank_r(d)) )
 実装制約と既知の限界:
 
 - bge-reranker-base は context window 512 tokens（BAAI 元仕様）。`(query, candidate content)` pair が超過しないよう char-budget ベースで truncate（query 200 chars 上限、pair 合計 1700 chars 上限）
+- diff 候補は sparse 本文と D1 補完本文の両経路で、query に応じた同じ content 枠を使う。既存の取り込み上限8000文字未満の保存本文だけを対象とする。上限到達本文は真の境界が失われた可能性があるため、path/hunkの引用が一意に残っていてもraw prefixを維持する。`type=diff` と `file_path` が保存形式 `commitMessage + "\n\n" + filePath + "\n\n" + patch` の境界に一意に一致し、後続 patch が完全な unified-diff hunk header で始まる場合、path 全体・最大120文字の commit 先頭行・patch の先頭をこの順で渡す。path・headline・区切りの合計を content 枠の半分以下に抑え、半分以上を patch に確保する（短い patch は存在する分だけ）。境界欠落・不一致・曖昧、空または認識不能な patch、配分内に収まらない長い path は従来の有界 raw prefix に戻す。既定 diff rerank 入力だけが変わり、ingestion・embedding/index bytes・ID・schema は維持する。再index や追加 GitHub/モデル呼び出しは不要。取り込み時に失った patch の復元、異なる score、検索品質向上の実測は保証しない。非diff と `doc_context=matched` の入力は従来どおり。
 - Workers AI は `contexts[].text` に length >= 1 を要求（エラー 5006: "Length of '/contexts/N/text' must be >= 1 not met"）。呼び出し時点で content が空のままの候補は rerank 入力から除外する（残った件数が 0 / 1 の場合は AI 呼び出しをスキップして passthrough）
 - reranker 入力の本文は 2 系統から供給する。sparse（FTS5）hit を持つ候補は本文を inline で保持している。dense-only 候補は FTS row が無いため、D1 `search_docs` から `vector_id IN (...)` の一括クエリ 1 回で本文を補完する（1 件ずつの fan-out はしない）。最も顕著だったのは nat index を分かち書きする前の日本語 query で、FTS5 のトークン化で BM25 hit が 0 件になり全候補が dense-only になるため、補完が無いと候補集合が空本文のまま reranker に渡り cross-encoder が一度も動かなかった。分かち書きでこの原因は解消したが、sparse 側が取りこぼした候補は依然として本文を持たずに届くので、補完自体は引き続き必要である。補完中の D1 失敗は致命的に扱わず、既に得られている本文だけで検索を継続する
 - `rerank_applied: true` は、実際に 1 件以上へ reranker score が付与された場合にのみ報告する。空の reranker 結果（スコア可能な本文が 0 件）は失敗と同じ扱いで、fusion 順を維持し `rerank_applied: false` とする。不変条件: `rerank_applied: true` なら必ず 1 件以上の `rerank_score` が non-null
@@ -481,6 +482,8 @@ repo 横断の複製（Li+ source が各 user repo の `.claude/` に複製さ�
 - `dense_only` — Vectorize のみ（debug、semantic 特化クエリ）
 - `sparse_only` — D1 FTS5 BM25 のみ（debug、exact term / identifier クエリ）
 
+**literal query の案内（`hint`、issue #251）.** `fusion` を省略し、trim 後の search mode の query が literal トークン1個のとき、応答に `hint: { reason: "literal_query", suggest: { fusion: "sparse_only" }, message }` を付ける。literal トークンは次のいずれか1つに完全一致するもの: `#N`（`#` の後に ASCII 数字）、ASCII 数字のみ、数字を1文字以上含む 7〜40 文字の16進文字列（大文字小文字不問）。それ以外——複数トークン、前後に語が付いたトークン、`defaced` のような16進英字だけの単語——には付けない。`fusion` を明示した呼び出し（`rrf` を含む）、scan mode、stored-content fetch には付けない。このフィールドは案内だけで、件数・順位・スコア・既定の融合は `fusion: "rrf"` を明示した呼び出しと同じである。既定の rrf 呼び出しは literal query に対して最悪の見え方をする: 正解が sparse rank 1 にいても、トークンを含まない dense 側の近傍が同じ結果集合に混ざり、呼び出し側が正解を素通りする。同じ query に `sparse_only` を与えると正解と残りの差が桁違いに開く。tool description には対応する用途→パラメータの1行（exact な文字列 -> `fusion: "sparse_only"`）を載せる。`fusion` の入力 schema は `default` を宣言しない。省略と明示の `rrf` を区別するためで、省略は handler 側で `rrf` に解決する。
+
 `rerank` パラメータで cross-encoder rerank を切り替え可能:
 
 - `true` (default) — RRF 合成後に bge-reranker-base で re-score
@@ -489,6 +492,14 @@ repo 横断の複製（Li+ source が各 user repo の `.claude/` に複製さ�
 この retrieval layer の目的は keyword match ではなく working state の復元である。3 段化の意図は、BGE-M3 の semantic 表現が弱い短い識別子・SHA prefix・固有名詞で sparse がカバーし、RRF で recall を確保しつつ、cross-encoder で precision を底上げすることにある。
 
 ## MCP Tools
+
+検索用の entry point は `search`。#104 / #105 で旧 4 tool を `search_issues` に統合し、#126 で `search` に改名した。mode をパラメータ集合で表現し、関連する取得用途を同じ tool から利用できる形にしている。
+
+- `list_recent_activity` は、空または省略した `query` と `sort`（`updated_desc` / `created_desc`）、`since` / `until` による activity scan に吸収した。
+- `get_doc_content` は、doc / wiki_doc 結果へ本文を inline する `include_content` に吸収した。
+- `get_issue_context` の live issue / PR 集約は廃止した。索引済み snapshot で足りる用途は `search` で扱い、最新の GitHub state が必要な場合は `gh` または webhook MCP で補う。linked PR、branch、CI、sub-issue、related release の live 集約を `search` が再現する保証はない。
+
+これらの旧 tool は現在公開していない。現在の tool surface には feedback 用の `memory_history`、`record_source_use`、`record_outcome` もあり、契約は [検索 feedback memory](2-feedback-memory.ja.md) に定義する。
 
 ### `search`
 
@@ -499,7 +510,7 @@ Purpose:
 
 Parameters:
 
-- `query` required
+- `query` optional — `vector_ids` 未指定で空または省略すると activity scan
 - `repo` optional
 - `state` optional
 - `labels` optional
@@ -509,6 +520,8 @@ Parameters:
 - `top_k` optional
 - `fusion` optional — `rrf` (default) / `dense_only` / `sparse_only`
 - `rerank` optional — `true` (default) / `false`
+- `sort` optional — `relevance` / `updated_desc` / `created_desc`（省略時は search mode で `relevance`、scan mode で `updated_desc`）
+- `include_content` optional — doc / wiki_doc の live 本文を inline（既定 false）
 - `since` / `until` optional — 半開区間 `[since, until)` の時間窓
 - `vector_ids` optional — 保存済み本文の取得。下記参照
 
@@ -519,8 +532,9 @@ Returns:
 - 追加 debug フィールド: `dense_score`、`sparse_score`、`dense_rank`、`sparse_rank`、`rerank_score`（rerank 無効時または fallback 時は null）
 - 同一実体の他の行を吸収した結果には `same_entity`（Entity Aggregation 参照）。`top_k` は行数ではなく実体数で数える
 - top-level metadata: `fusion`、`dense_candidates`、`sparse_candidates`、`rerank_requested`、`rerank_applied`、`filters_unmatched`
+- `hint`（search mode で、`fusion` 省略かつ literal トークン1個の query のときだけ）— 切替オプションの「literal query の案内」参照
 
-**フィルタ不成立（`filters_unmatched`）.** `repo` はフルスラッグ（`owner/repo`）の完全一致である——dense 側は Vectorize metadata の `$eq`、sparse 側は `d.repo = ?`。`path_prefix` は repository-relative path が指定 directory prefix で始まる doc 行を選ぶ。短いリポジトリ名や、doc 行を1件も選ばない path prefix を渡すと、返るレスポンスは「本当にヒットが無かった」場合と同じ形になる。`filters_unmatched` がこの2つを分ける: search mode では常に存在し、`[]` は適用した全フィルタが空でない母集合を選べたこと（つまり `count: 0` は真にヒットゼロ）を意味し、名前が載っていればそのフィルタの母集合が空、すなわち誤っているのはクエリではなくフィルタの値である。
+**フィルタ不成立（`filters_unmatched`）.** `repo` はフルスラッグ（`owner/repo`）の完全一致である——dense 側は Vectorize metadata の `$eq`、sparse 側は `d.repo = ?`。`path_prefix` は repository-relative path が指定 directory prefix で始まる doc 行を選ぶ。短いリポジトリ名や、doc 行を1件も選ばない path prefix を渡すと、返るレスポンスは「本当にヒットが無かった」場合と同じ形になる。`filters_unmatched` がこの2つを分ける: search / scan mode では常に存在し、`[]` は確認できた不一致がないことを意味し（プローブ失敗は一致の証明ではない）、名前が載っていればそのフィルタの母集合が空、すなわち誤っているのはクエリではなくフィルタの値である。
 
 区別にフィールドを割く理由は、エージェンティックな多段検索が silent zero のコストを反転させるからである。単発検索ならゼロは呼び出し側が見に行く行き止まりだが、検索ループの中では「この角度には何も無かった」という正常な中間結果として消費されて次へ回る。フィルタ不成立が表に出ないまま、クエリ予算を1回分、偽陰性に使って終わる。
 
@@ -529,6 +543,8 @@ Returns:
 **scan mode（query 空）.** Vectorize / FTS5 / reranker を経由せず、structured store の recency endpoint から集約する。`since` / `until` と文書 `path_prefix` は store 側へ push down されるので、窓に対象行があれば、その窓がどれだけ古くても、prefix 外に新しい文書が何件あっても返る。`since` 省略時の既定は `until` の 7 日前（`until` も省略時は現在の 7 日前）。`until` だけ指定した問い合わせが「下限が上限より新しい空窓」に潰れないための既定である。
 
 **文書 path prefix.** `path_prefix` は `type: "doc"` と組み合わせた場合だけ有効。repository-relative directory を表し、末尾 `/` が必須で、先頭 `/`、backslash、NUL、空 segment、`.` / `..` segment を含めず、Vectorize が string metadata の先頭64 byteだけを索引する制約に合わせUTF-8で64 byte以内とする。dense / sparse は `doc_path` に同じ半開 lexical range を適用し、scan は range を doc store query へ押し下げ、返った行を `startsWith` でも確認する。fetch mode は `vector_ids` が行を直接名指しするため、従来どおり無視する。
+
+scan mode は候補行がゼロで取得元がすべて完了した場合だけ `repo` の存在を確認する。時間・type・path 等の条件を外し、structured store の全8テーブルを確認し、`search_docs` は使わない。窓外や別 type にだけ存在する repo は `filters_unmatched: []` となる。プローブ失敗や不正な応答では不一致を追加しない。scan mode で `path_prefix` の不一致は検出しない。
 
 scan mode は top-level に `truncated` を追加する。窓が応答に載せた以上の行を持つとき true になる（endpoint が cap 一杯まで返した、または merge 後の件数が `top_k` を超えた）。これが「該当なし」と「読み切れていない」を呼び出し側に区別させる: 返った最古の行の時刻を次の `until` にして遡ればよい。両者を区別できない欠損調査ツールは、存在しない欠損を報告し実在する取り込みを見落とす——#178 の再検証で 1 日に 2 度踏んだ誤りがこれである。
 
@@ -543,34 +559,6 @@ id が載るのは search mode の結果だけである——scan mode は struc
 `include_content` は別軸であり、既存挙動は変更しない。doc は完全なファイルが必要なので GitHub contents API（および `raw.githubusercontent.com/wiki`）からファイル全体を読み直しており、5 件上限はその API fan-out を抑えるためにある。fetch mode は D1 を読み、上限は呼び出し側が挙げた id の数（1 回あたり最大 50、`top_k` の上限に合わせた）である。同じ「content」でも取得元も上限の根拠も異なる。1 つのフラグに両方を載せることは、1 つの保証で 2 つの挙動を覆うことになる。
 
 非スコープ: 保存されている文字列が embedding input そのものであるため、8000 文字の上限が embedding と保存の双方を兼ねている状態にある。FTS 側に truncate しない本文を持たせるのが根本の形だが、既存行の再 index が必要になる。fetch mode は「既に持っているものを返す」に限定する。
-
-### `get_issue_context`
-
-Purpose:
-
-- 単一 issue または pull request の周辺 state を集約する
-
-Returns:
-
-- issue / PR details
-- linked PRs
-- branch information
-- CI status
-- sub-issues
-- 推定可能な related releases
-
-### `list_recent_activity`
-
-Purpose:
-
-- tracked repository 群の recent activity feed を返す
-
-Returns:
-
-- created / updated / closed issue / PR activity
-- release publication activity
-- documentation update activity
-- commit diff indexing activity
 
 ## Authentication
 
@@ -656,6 +644,8 @@ embedding が失敗した record は incomplete と分かる形で残し、次�
 
 ## Future Scope
 
+Issue #275 の既定変更を伴わない固定capture比較は [Offline Abstention Replay](4-abstention-replay.ja.md) に入力契約・指標・残るreader評価を定義する。
+
 - ranking と filtering の改善
 - multi-agent handoff retrieval の改善
 - cross-repository state recovery の改善
@@ -674,6 +664,26 @@ Issue #263 の調査で再現した issue_comment.deleted の部分削除: Vecto
 
 ## リリース metadata の一致（Issue #261）
 
-両 CD packaging job は bridge package、lock root、MCP Bundle manifest、MCP registry の npm version を同じ検証済み release tag から同期し、pack / publish 前に一致を assert する。依存版、schema、runtime 条件、Worker の挙動を保持する。対象 field と検証 command は [版数と公開成果物](installation.ja.md#versioning-and-published-artifacts) に定義する。commit 済み版は placeholder のままとし、trusted publishing は別変更とする。
+両 CD packaging job は bridge package、lock root、MCP Bundle manifest、MCP registry の npm version を同じ検証済み release tag から同期し、pack / publish 前に一致を assert する。依存版、schema、runtime 条件、Worker の挙動を保持する。対象 field と検証 command は [版数と公開成果物](installation.ja.md#versioning-and-published-artifacts) に定義する。commit 済み版は placeholder のままとする。npm 公開 job は job 単位の `contents: read` / `id-token: write` と対応する固定版 npm CLI により Trusted Publishing（OIDC）を使い、npm token 公開経路を持たない。[npm 公開認証](installation.ja.md#npm-publishing-authentication) に publisher identity と検証境界を定義する。
 
 source の `docs/_Sidebar.md` は既存 Feedback Memory EN/JA ページを参照し、release 後の Wiki navigation に含める。
+
+### Offline document-tail comparison (#279)
+
+固定公開文書の後半発見を検討する opt-in sparse-only 実験は [Document Tail Replay](5-document-tail-replay.ja.md) の契約に従う。prefix8000 / fullbody / nonoverlap8000 の比較、入力・source hash、named target と exact literal source の別採点、静的rerank予算、節長分布を記録する。既定の検索・embedding・reranker・live索引は変更しない。
+
+
+### Doc/wiki 独立全文 sparse source
+
+#284 は既定 off の保存・operator 基盤を追加する。[全文 sparse source 契約](6-full-sparse-sources.ja.md)に従い prefix corpus、既定検索、graph、vector 数を維持する。matched 検索は #281 の別作業。
+
+sparse operator の 2 経路は既存 Worker secret と `GITHUB_TOKEN` ヘッダの完全一致で認証し、secret が未設定・空なら401。専用 token と Authorization bearer は受け入れない。GitHub source 取得は従来の `GITHUB_TOKEN` を使う。既定 off の更新を含め、prefix revision CAS により版修復と owner 保存を同一 D1 batch に結ぶ。
+# 明示的な文書一致コンテキスト (#281)
+
+legacy code/trigram prefix 証拠は、未準備と準備済み owner の両方に共通 scope を LIMIT 前に適用して保持する。独立した全文 code storage/index は追加しない。code strict arm を他 arm と同じ順位定数で統合し、一資料一票を維持する。全文 nat の位置がない code-only prefix 候補は `code_only_prefix` 理由で原文抜粋をせず既存本文を返す。coverage は先行 SELECT の観測値であり、後続候補 batch と同一 snapshot を保証しない。
+
+coverage の total=0 は metadata scope に対象なし。full=total による status=complete でも全 repo の準備完了を意味しない。total>0 で候補0件なら対象資料はあるが検索語に一致しない状態であり、両者は件数から区別する。
+
+`doc_context: matched` は非空 query と doc/wiki_doc に限定する。省略および prefix は従来契約を維持する。検索は search_docs の共通 scope 内で、有効な full owner の全文 FTS と、それ以外の prefix FTS を LIMIT 前に分割する。strict を relaxed より先にし、各母集団内の順位を同じ RRF 定数で合成する。同一 vector は一票だけとする。coverage は語との一致前の対象全体を数え、未準備の後半は検索できない。全文読取り失敗時には unavailable を明示し、準備済みを除外しない従来 prefix 候補へ戻る。
+
+抜粋は postfilter と base 本文供給、非空判定後の最大50件に限定する。狭い snippet/版/bytes を先に読み、keyword 順位と vector_id 順で raw 合計1MiB、資料 raw256KiB/segmented512KiB/owner1MiB を割り当てる。raw は最大5件ずつ取得し、位置 map は1件ずつ検証する。原文 path+2改行+body の連続1400 UTF16 units 以下を、版・hash・保存 segmentation 完全一致・一意 fragment・surrogate 境界検証後にモデルと matched_context の両方へ渡す。不成立は資料を残して prefix と理由を返す。indexed 抜粋と live include_content は別欄とする。予算は工学的初期値であり Cloud CPU/heap 限界の証明ではない。取り込みフラグ、保存/backfill、graph と frozen corpus は変更しない。

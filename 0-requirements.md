@@ -107,10 +107,11 @@ Consequences of statelessness:
   through the handler's per-request auth context rather than from an instance
   field.
 - The Durable Objects that once served MCP (`RagMcpAgent`, `RagMcpAgentV2`) are
-  out of the serving path. Their classes remain exported as retired stubs
-  because Cloudflare requires every class named in a past migration to exist in
-  the script; removing them needs a `deleted_classes` migration. `IssueStore`,
-  which holds real data, gains independent memory tables in #259.
+  out of the serving path. Their binding (`MCP_OBJECT`) and classes were removed
+  and the classes deleted by the `v3` `deleted_classes` migration (#230), which
+  also deletes their stored instances. `IssueStore`, which holds real data, is
+  the only Durable Object class the Worker exports, and gains independent memory
+  tables in #259.
 
 The revision is a private contract between this repository's two artifacts. The
 npx bridge (`mcp-server/`) is the only way to reach the Worker — `server.json`
@@ -144,7 +145,7 @@ Responsibilities:
 
 `push` is used to detect changes in all `.md` files across the repository. The same `push` events also drive per-commit diff indexing: each commit produces N vectors (one per file with a textual patch), with embedding input being `commit message + file path + patch`. This surface makes deleted files and non-`.md` extensions searchable as judgment history.
 
-**Doc deletions on the `push` path** tear down the same three surfaces the cron reap does — Vectorize, D1 FTS5, and the structured store — each independently, so one failing surface cannot strand the others (issue #206). Graph edges are again not torn down, for the same reason as the cron reap: a doc vector ID is never a `doc_edges` endpoint. Unlike the cron reap there is no per-run deletion cap: a push payload names its own removals, so the loop is bounded by the event rather than by an accumulated backlog. The `deleted` count in the response body counts docs whose three surfaces all came down, so `removed - deleted` is the partial-teardown count visible in the delivery log; the cron reap's counter instead counts attempts, because there it doubles as the budget counter that gates the ETag hold.
+**Doc deletions on the `push` path** tear down the same three surfaces the cron reap does — Vectorize, D1 FTS5, and the structured store — each independently, so one failing surface cannot strand the others (issue #206). The store record goes last and only when the other two came down: it is what keeps the doc on the cron reap's candidate list, so a partial teardown is finished by the next cron run instead of stranding the surviving row (issue #282). Graph edges are again not torn down, for the same reason as the cron reap: a doc vector ID is never a `doc_edges` endpoint. Unlike the cron reap there is no per-run deletion cap: a push payload names its own removals, so the loop is bounded by the event rather than by an accumulated backlog. The `deleted` count in the response body counts docs whose three surfaces all came down, so `removed - deleted` is the partial-teardown count visible in the delivery log; the cron reap's counter instead counts attempts, because there it doubles as the budget counter that gates the ETag hold.
 
 ### 3. Cron Poller
 
@@ -199,9 +200,9 @@ Both phases obey one watermark invariant: **a watermark never moves past a commi
 
 The tradeoff is liveness: a commit that fails on every attempt blocks its phase's watermark. The run log names the boundary commit, and `POST /admin/diff-watermark` (see the installation guide) moves the watermark manually — the same endpoint used to replay a period whose commits were lost by an earlier version of the poller.
 
-The docs poller reads the repository tree with a conditional `If-None-Match` request and diffs it against the stored doc records: entries whose blob SHA moved are re-embedded, entries present in the store but absent from the tree are reaped. **The reap tears down three surfaces** — Vectorize, D1 FTS5, and the structured store — each independently, so a Vectorize failure cannot strand the D1 rows users actually retrieve. It is three and not the wiki reap's four because a doc vector ID is never a `doc_edges` endpoint: `indexWikiEdges` is the only writer and both the source and the computed destination IDs are wiki vector IDs. Add the edge teardown here if that invariant changes (issue #203). The reap reaches only the current vector-ID generation; the pre-migration generation is unreachable by construction and is cleaned out separately (see Vector Store, "Pre-migration generation").
+The docs poller reads the repository tree with a conditional `If-None-Match` request and diffs it against the stored doc records: entries whose blob SHA moved are re-embedded, entries present in the store but absent from the tree are reaped. **The reap tears down three surfaces** — Vectorize, D1 FTS5, and the structured store — each independently, so a Vectorize failure cannot strand the D1 rows users actually retrieve. The store record goes last and only when the other surfaces came down: the reap reads its candidates from the store, so dropping the record while a row survived elsewhere stranded that row for good and the deleted doc kept answering searches (issue #282). The wiki reap follows the same rule. On the write side, a failed FTS5 upsert fails the whole doc or wiki upsert, so the store keeps the old version and the next poll retries the page. It is three and not the wiki reap's four because a doc vector ID is never a `doc_edges` endpoint: `indexWikiEdges` is the only writer and both the source and the computed destination IDs are wiki vector IDs. Add the edge teardown here if that invariant changes (issue #203). The reap reaches only the current vector-ID generation; the pre-migration generation is unreachable by construction and is cleaned out separately (see Vector Store, "Pre-migration generation").
 
-**Reap budget.** The reap is capped at `MAX_DOC_DELETIONS_PER_REPO_PER_RUN` (default 5) per repo per run, the same guard the wiki reap carries: at 3 subrequests per deletion an unbounded loop over a mass deletion could exhaust the light cron's invocation budget on its own and starve every repo behind it — a single PR removing 66 `.md` files puts all of them on one run. The drain is monotonic, since a reaped doc's store row is gone and the leftover set only shrinks. This surface therefore has three ways to leave work behind, and **any one of them holds the tree ETag back** per the ETag hold above: the fetch cap leaves changed docs unprocessed (issue #149), the delete cap leaves deletions unreaped (issue #203), and a failed embed leaves a doc whose store row still carries the old `blobSha` (issue #211).
+**Reap budget.** The reap is capped at `MAX_DOC_DELETIONS_PER_REPO_PER_RUN` (default 5) per repo per run, the same guard the wiki reap carries: at 3 subrequests per deletion an unbounded loop over a mass deletion could exhaust the light cron's invocation budget on its own and starve every repo behind it — a single PR removing 66 `.md` files puts all of them on one run. The drain is monotonic, since a reaped doc's store row is gone and the leftover set only shrinks. This surface therefore has four ways to leave work behind, and **any one of them holds the tree ETag back** per the ETag hold above: the fetch cap leaves changed docs unprocessed (issue #149), the delete cap leaves deletions unreaped (issue #203), a failed embed leaves a doc whose store row still carries the old `blobSha` (issue #211), and a partial teardown leaves a deleted doc whose store record was kept (issue #282).
 
 Neither the docs nor the releases loop carries an embedding cap of its own. Their fan-out caps (10 each) sit below `MAX_EMBEDDINGS_PER_RUN` = 50 and bound the embed count by construction, so the guards those loops used to hold were unreachable — and unreachable code left the reader unable to tell whether it also owed the ETag hold, which is how the issue #211 hole read as ambiguous rather than as a defect. **That constant relation is asserted by a test**, not left to the comments at the cap sites: fan-out caps on this repo get retuned (issue #134 took the comment fetch cap from 30 to 10), and raising one past 50 would otherwise remove the surface's embed bound in silence. A failing assertion is not a verdict that the new cap is wrong — it says the loop now needs its embedding guard back, folded into that loop's ETag-hold condition so a deferred item still holds the ETag.
 
@@ -360,8 +361,7 @@ Durable Object with SQLite stores structured records for:
 
 This store supports:
 
-- `get_issue_context`
-- `list_recent_activity`
+- time-ordered activity scan through `search` (empty or omitted query)
 - enrichment of semantic search hits
 
 **Recency window.** Every `/recent*` endpoint reads a half-open window `[since, until)` over the surface's own timestamp column (`updated_at`, `published_at`, `commit_date`), newest first, capped at `limit` rows. Both bounds are part of the SQL. Applying `until` to the returned rows instead is what made old windows unreachable: the cap takes the newest rows first and the filter then drops all of them, so a window holding thousands of rows still read as zero (issue #194). The per-endpoint cap stays — it bounds the subrequest / D1 read budget — but it now truncates the window rather than replacing it.
@@ -423,6 +423,7 @@ Rationale:
 Implementation constraints and known limitations:
 
 - bge-reranker-base inherits BAAI's 512-token context window. Each `(query, candidate content)` pair is truncated by character budget (query: 200 chars max, pair total: 1700 chars max) since no tokenizer is available in Workers.
+- Diff candidates use the same query-dependent content budget on sparse and D1-backfilled paths. Only stored content shorter than the existing 8000-character ingestion cap is eligible: cap-reaching content may have lost its real boundary and retains the raw prefix even if one path/hunk quotation survives. When `type=diff` and `file_path` uniquely identify the stored `commitMessage + "\n\n" + filePath + "\n\n" + patch` boundary and the remaining patch starts with a complete unified-diff hunk header, the reranker receives the full path, a commit first line capped at 120 characters, then the patch prefix. Path/headline/separator overhead cannot exceed half the content budget, reserving at least half for patch (or all available patch when shorter). Missing/mismatched/ambiguous boundaries, empty or unrecognizable patches, and paths too long for that allocation retain the bounded raw prefix. This changes default diff rerank input only: ingestion, embedding/index bytes, IDs and schema stay unchanged; no reindex or additional GitHub/model calls are needed. It neither restores ingestion-truncated patches nor guarantees unequal scores or measured ranking improvement. Non-diff and `doc_context=matched` inputs retain their existing behavior.
 - Workers AI requires every `contexts[].text` to be at least one character long (error 5006: "Length of '/contexts/N/text' must be >= 1 not met"). Candidates whose content is still empty at call time are filtered out of the rerank input; if 0 or 1 non-empty candidates remain the call is skipped entirely.
 - Reranker input content is supplied from two sources. Candidates with a sparse (FTS5) hit carry their content inline. Dense-only candidates have no FTS row, so their content is backfilled from D1 `search_docs` in a single batched `vector_id IN (...)` query issued once per search — never a per-candidate fan-out. The acute case was a Japanese query before the nat index was segmented: FTS5 tokenization yielded zero BM25 hits, every candidate was therefore dense-only, and without this backfill the whole candidate set reached the reranker empty and the cross-encoder never ran. Segmentation removed that specific cause, but any candidate the sparse ranker misses still arrives without content, so the backfill remains required. A D1 failure during backfill is non-fatal: the search proceeds with whatever content is already available.
 - `rerank_applied: true` is reported only when at least one candidate actually received a reranker score. An empty reranker result (no scorable content) is treated the same as a failure — fusion order stands and `rerank_applied` is `false`. The invariant is that `rerank_applied: true` always implies at least one non-null `rerank_score` in the response.
@@ -486,6 +487,8 @@ Cross-repo duplication (the same Li+ source file copied into every user repo's `
 - `dense_only` — query Vectorize only (debugging, semantic-heavy queries).
 - `sparse_only` — query D1 FTS5 BM25 only (debugging, exact-term / identifier queries).
 
+**Literal-query hint (`hint`, issue #251).** When `fusion` is omitted and the trimmed search-mode query is one literal token, the response carries `hint: { reason: "literal_query", suggest: { fusion: "sparse_only" }, message }`. A literal token is exactly one of: `#N` (`#` followed by ASCII digits), ASCII digits only, or a 7-40 character hex string (case-insensitive) containing at least one digit. Anything else — several tokens, a token with surrounding words, a hex-letters-only word such as `defaced` — gets no hint. An explicit `fusion` (including `rrf`), scan mode and stored-content fetch never carry it. The field is guidance only: result count, order, scores and the default fusion are the same as an explicit `fusion: "rrf"` call. The default rrf call is the worst presentation for a literal query: the exact match can sit at sparse rank 1 while dense-side neighbours that do not contain the token share the result set, so a caller reads past it; `sparse_only` on the same query separates the match from the rest by orders of magnitude. The tool description carries the matching use-to-parameter line (exact string -> `fusion: "sparse_only"`). The `fusion` input schema declares no `default` so that an omitted value stays distinguishable from an explicit `rrf`; the handler resolves omission to `rrf`.
+
 `search` also accepts a `rerank` parameter:
 
 - `true` (default) — re-score the RRF-fused candidates with bge-reranker-base.
@@ -494,6 +497,14 @@ Cross-repo duplication (the same Li+ source file copied into every user repo's `
 The retrieval layer is intended to recover working state, not merely keyword matches. The 3-tier design lets sparse cover BGE-M3's weak regime (short identifiers, SHA prefixes, proper nouns), RRF maintains recall across both rankers, and the cross-encoder lifts precision on the surviving candidates.
 
 ## MCP Tools
+
+The retrieval entry point is `search`. #104 / #105 consolidated the former four tools into `search_issues`, renamed to `search` in #126. Modes are expressed through parameter sets so related retrieval use cases share one tool.
+
+- `list_recent_activity` was absorbed into activity scan: an empty or omitted `query`, `sort` (`updated_desc` / `created_desc`), and `since` / `until`.
+- `get_doc_content` was absorbed into `include_content`, which inlines file content for doc / wiki_doc results.
+- `get_issue_context` live issue / PR aggregation was retired. `search` serves uses that can rely on indexed snapshots; callers needing current GitHub state use `gh` or webhook MCP. `search` does not promise to reproduce live aggregation of linked PRs, branches, CI, sub-issues, or related releases.
+
+These former tools are no longer exposed. The current tool surface also includes `memory_history`, `record_source_use`, and `record_outcome` for feedback; their contracts are defined in [Search Feedback Memory](2-feedback-memory.md).
 
 ### `search`
 
@@ -504,7 +515,7 @@ Purpose:
 
 Parameters:
 
-- `query` required
+- `query` optional — empty or omitted selects activity scan when `vector_ids` is absent
 - `repo` optional
 - `state` optional
 - `labels` optional
@@ -514,6 +525,8 @@ Parameters:
 - `top_k` optional
 - `fusion` optional — `rrf` (default) / `dense_only` / `sparse_only`
 - `rerank` optional — `true` (default) / `false`
+- `sort` optional — `relevance` / `updated_desc` / `created_desc` (default: `relevance` in search mode, `updated_desc` in scan mode)
+- `include_content` optional — inline live doc / wiki_doc content (default false)
 - `since` / `until` optional — half-open time window `[since, until)`
 - `vector_ids` optional — stored-content fetch; see below
 
@@ -524,8 +537,9 @@ Returns:
 - additional debug fields per result: `dense_score`, `sparse_score`, `dense_rank`, `sparse_rank`, `rerank_score` (null when rerank disabled or when graceful fallback engaged)
 - `same_entity` on results that absorbed other rows of the same entity (see Entity Aggregation); `top_k` counts entities, not rows
 - top-level metadata: `fusion`, `dense_candidates`, `sparse_candidates`, `rerank_requested`, `rerank_applied`, `filters_unmatched`
+- `hint` (search mode, only for a literal-token query with `fusion` omitted) — see Literal-query hint under Fusion mode toggle
 
-**Unmatched filters (`filters_unmatched`).** `repo` takes the full slug (`owner/repo`) and matches exactly — on the dense side as a Vectorize metadata `$eq`, on the sparse side as `d.repo = ?`. `path_prefix` selects doc rows whose repository-relative path begins with the named directory prefix. A bare repository name or a path prefix that selects no doc row therefore produces a response shaped exactly like a genuine zero-hit search. `filters_unmatched` separates the two: it is always present in search mode, `[]` means every applied filter selected a non-empty population (so `count: 0` really is "no hits"), and a listed name means that filter's population is empty — the value is wrong, not the query.
+**Unmatched filters (`filters_unmatched`).** `repo` takes the full slug (`owner/repo`) and matches exactly — on the dense side as a Vectorize metadata `$eq`, on the sparse side as `d.repo = ?`. `path_prefix` selects doc rows whose repository-relative path begins with the named directory prefix. A bare repository name or a path prefix that selects no doc row therefore produces a response shaped exactly like a genuine zero-hit search. `filters_unmatched` separates the two: it is always present in search and scan modes, `[]` means no mismatch was confirmed (probe failure does not prove a match), and a listed name means that filter's population is empty — the value is wrong, not the query. The tool description tells the caller when to pass `repo`: whenever the question is about a known repository, since without it a near-duplicate from another repository can rank first, and to leave it unset only when the question spans repositories. The default stays unfiltered so cross-repository questions keep working.
 
 The distinction is worth a field because agentic multi-step search inverts the cost of a silent zero. In a single search a zero is a dead end the caller inspects; in a search loop it is a normal intermediate result ("nothing down this angle") that the caller consumes and moves past, so the mis-specified filter never surfaces and one query out of the budget is spent on a false negative.
 
@@ -534,6 +548,8 @@ The checks are existence probes run only when the candidate set is empty — a n
 **Scan mode (empty query).** Vectorize / FTS5 / reranker are skipped and the result set is aggregated from the structured store's recency endpoints. `since` / `until` and document `path_prefix` are pushed down to the store, so a window returns matching rows whenever it holds them, however far back it sits and however many newer documents exist outside the prefix. `since` defaults to 7 days before `until` (before now when `until` is omitted), so an `until`-only query does not degenerate into an empty window above its own ceiling.
 
 **Document path prefix.** `path_prefix` is valid only with `type: "doc"`. It names a repository-relative directory, must end in `/`, must not begin with `/`, contain backslashes, NUL, empty segments, or `.` / `..` segments, and must fit in 64 UTF-8 bytes because Vectorize indexes only that prefix of string metadata. Dense and sparse retrieval use the same half-open lexical range over `doc_path`; scan mode pushes the range into the doc store query and verifies `startsWith` on returned rows. Fetch mode continues to ignore it because `vector_ids` names rows directly.
+
+Scan mode probes `repo` only when no candidate rows were collected and the scan sources completed. Its existence probe reads all eight structured-store source tables, without time, type, path, or other filters; it does not use `search_docs`. An existing repo outside the window or selected type therefore returns `filters_unmatched: []`. Failed or malformed probes add no mismatch. Scan mode does not probe `path_prefix`.
 
 Scan mode adds one top-level field, `truncated`, which is true when the window holds more rows than the response carries — either an endpoint filled its row cap, or the merged set was longer than `top_k`. This is what tells a caller that zero results means "no such rows" rather than "the read stopped short": walk backwards by re-issuing the scan with `until` set to the oldest row returned. A gap-hunting tool that cannot separate those two answers reports absent rows that exist and misses rows that do not, which is how #178 was mis-diagnosed twice in one day.
 
@@ -548,34 +564,6 @@ Ids are carried by search-mode results only — scan mode reads the structured s
 `include_content` is a separate axis and stays unchanged: it re-reads whole files from the GitHub contents API (and `raw.githubusercontent.com/wiki`) because a doc needs its full text, and its 5-row cap exists to bound that API fan-out. Fetch mode reads D1 and is bounded by the ids the caller listed (max 50 per call, mirroring the `top_k` ceiling). Same word, different source and different bound — one flag over both would be one guarantee over two behaviors.
 
 Out of scope: the stored text is the embedding input, so one 8000-character limit currently serves both embedding and retention. Giving the FTS side an untruncated body is the root-level shape, but it requires re-indexing existing rows. Fetch mode returns what the index already holds.
-
-### `get_issue_context`
-
-Purpose:
-
-- aggregate the state around one issue or pull request
-
-Returns:
-
-- issue or PR details
-- linked PRs
-- branch information
-- CI status
-- sub-issues when available
-- related releases when inferable
-
-### `list_recent_activity`
-
-Purpose:
-
-- provide a recent activity feed across tracked repositories
-
-Returns:
-
-- created, updated, and closed issue or PR activity
-- release publication activity
-- documentation update activity
-- commit diff indexing activity
 
 ## Authentication
 
@@ -661,6 +649,8 @@ If an embedding attempt fails, the state must remain detectable as incomplete so
 
 ## Future Scope
 
+Issue #275 の固定capture比較の契約は [Offline Abstention Replay (JA)](4-abstention-replay.ja.md) を参照する。既定検索の変更とreader効果の採用判断は含まない。
+
 - stronger ranking and filtering behavior
 - better multi-agent handoff retrieval
 - better cross-repository state recovery
@@ -679,6 +669,26 @@ Issue #259 version contract: live inline doc/wiki uses the returned-text SHA-256
 
 ## Release metadata consistency (Issue #261)
 
-Both CD packaging jobs must derive the bridge package, lock root, MCP Bundle manifest and MCP registry npm versions from the same validated release tag and assert agreement before packing or publishing. Preserve dependency versions, schemas, runtime constraints and Worker behavior. [Versioning and published artifacts](installation.md#versioning-and-published-artifacts) owns the affected fields and validation command. Committed versions remain placeholders; trusted publishing is a separate change.
+Both CD packaging jobs must derive the bridge package, lock root, MCP Bundle manifest and MCP registry npm versions from the same validated release tag and assert agreement before packing or publishing. Preserve dependency versions, schemas, runtime constraints and Worker behavior. [Versioning and published artifacts](installation.md#versioning-and-published-artifacts) owns the affected fields and validation command. Committed versions remain placeholders. The npm publishing job uses Trusted Publishing (OIDC) with job-scoped `contents: read` / `id-token: write`, a compatible pinned npm CLI, and no npm token publishing path. [Publishing authentication](installation.md#npm-publishing-authentication) defines the publisher identity and verification boundary.
 
 The source `docs/_Sidebar.md` must link the existing Feedback Memory EN/JA pages so release wiki navigation includes them.
+
+### Offline document-tail comparison (#279)
+
+固定公開文書の後半発見を検討する opt-in sparse-only 実験は [Document Tail Replay](5-document-tail-replay.ja.md) の契約に従う。prefix8000 / fullbody / nonoverlap8000 の比較、入力・source hash、named target と exact literal source の別採点、静的rerank予算、節長分布を記録する。既定の検索・embedding・reranker・live索引は変更しない。
+
+
+### Independent full sparse doc/wiki sources
+
+Issue #284 adds a default-off storage/operator foundation; its contract is [Full sparse sources](6-full-sparse-sources.ja.md). It preserves the prefix corpus, default retrieval, graph and vector count. Matched retrieval remains #281.
+
+The two sparse operator endpoints require an exact match between the `GITHUB_TOKEN` header and the existing Worker `GITHUB_TOKEN` secret, and return 401 when the secret is unset or empty. Dedicated tokens and Authorization bearer credentials are not accepted; GitHub source fetching retains `GITHUB_TOKEN`. Version repair and owner writes share a D1 batch guarded by the prefix revision, including default-off updates.
+# Explicit matched document context (#281)
+
+Legacy code/trigram prefix evidence is retained for both unprepared and prepared owners, with the same canonical metadata scope before LIMIT. No full code storage/index is added. The strict code arm uses the same rank constant and deduplicates to one vote per vector. Code-only prefix hits without a full natural-language position keep their base text with `code_only_prefix` rather than claiming a matched excerpt. Coverage is an earlier SELECT observation, not a guaranteed shared snapshot with the subsequent candidate batch.
+
+Coverage total=0 means the metadata scope is empty; its status=complete (full=total) does not imply repository-wide preparation. A nonempty scope with no candidates instead means no term matches. Counts distinguish these cases.
+
+`doc_context: matched` requires a nonempty query and doc/wiki_doc type; prefix and omission preserve existing retrieval. The canonical metadata scope separates current full owners from prefix-only owners before LIMIT. Strict precedes relaxed; independent corpus ranks use the same RRF constant and each vector contributes once. Coverage counts the scope before term matching. Unprepared tails cannot be searched; unavailable full retrieval falls back to every legacy prefix owner.
+
+After postfilters, base text supply and nonempty checks, at most 50 candidates may resolve excerpts. Narrow snippets/version/bytes precede raw reads, with a 1 MiB raw request budget, 256 KiB raw / 512 KiB segmented / 1 MiB owner per source, batches of five and one position map at a time. Verified excerpts are contiguous original slices of at most 1400 UTF16 units, with exact path, source version, body/source/raw/excerpt hashes, saved segmentation equality, unique fragments and safe surrogate boundaries. The model and matched_context receive the same text; live include_content remains separate. Failed validation retains the prefix candidate and supplies a reason. Budgets are initial engineering limits, not measured Cloud CPU/heap guarantees. Storage, backfill, ingest enablement, graph and frozen corpora remain unchanged.
