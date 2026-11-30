@@ -145,6 +145,34 @@ echo "<github-token>" | wrangler secret put GITHUB_TOKEN
 echo "<webhook-secret>" | wrangler secret put GITHUB_WEBHOOK_SECRET
 ```
 
+`GITHUB_TOKEN` authenticates the admin endpoints. It is also the token the Worker reads GitHub with until the GitHub App below is configured.
+
+### GitHub App for the Worker's GitHub reads
+
+A personal token stops working when its owner loses access. To read GitHub as the organization instead, use the installation token of a GitHub App the organization owns. A human performs these steps. Never put the private key in chat, an issue, a commit, or `[vars]`.
+
+1. In the settings of the organization-owned App, confirm the read permissions of section 4 and that it is installed on the organization.
+2. Set `GITHUB_APP_ID` and `GITHUB_APP_INSTALLATION_ID` under `[vars]` in `wrangler.toml`, and deploy. They are not secret. The repository carries the values of the Liplus-Project deployment (App `liplus-rag-mcp-org`); replace them for your own deployment. The installation ID is the number at the end of the URL of the installation's settings page.
+3. On the App settings page, under **Private keys**, choose **Generate a private key**. A `.pem` file is downloaded. No conversion is needed.
+4. Register the file as the Worker secret, from the repository root. Pipe the file: the interactive prompt takes a single line.
+
+   ```bash
+   npx wrangler secret put GITHUB_APP_PRIVATE_KEY < path/to/downloaded.private-key.pem
+   ```
+
+   ```powershell
+   Get-Content -Raw path\to\downloaded.private-key.pem | npx wrangler secret put GITHUB_APP_PRIVATE_KEY
+   ```
+
+   `wrangler secret put` refuses while the newest Worker version is not the deployed one, which a build of an unmerged branch can cause. Deploy the main branch first, then run it again.
+
+5. Delete the downloaded file.
+6. Watch the next crons with `npx wrangler tail`: no `GitHub App installation token unavailable` and no `401`, and the watermarks advance.
+
+From registration on, GitHub reads use the installation token only. If it cannot be obtained, the reads fail and the reason is logged; they do not fall back to `GITHUB_TOKEN`. To return to `GITHUB_TOKEN`, run `npx wrangler secret delete GITHUB_APP_PRIVATE_KEY`.
+
+If a public repository outside the installation's selection turns out to be unreadable (404 or 403 in the log), add it to the installation's repositories.
+
 ## 6. Configure variables
 
 Set `POLL_REPOS` to a comma-separated list of repositories.
@@ -320,7 +348,7 @@ Operational notes:
 - `orphansDeferred` counts reap candidates the call never reached, because it hit either the per-run delete cap or the per-run probe cap; keep calling until it reaches 0. A candidate that was reached and withheld is reported by `orphansWithheld`, not here — the two budgets are separate so a withheld candidate cannot spend a delete slot and stall the real deletions ordering behind it (issue #197)
 - `fetches` may exceed `limit` by up to 3 on a call whose *first* page needs more candidates than the budget allows. Probing a page is up to 4 attempts (two filename candidates x `md` / `markdown`), and a probe cut short mid-list is not an observed result, so the walk would otherwise re-probe that page on every call without ever moving the cursor. The first page of each call is therefore allowed to finish its candidate list; every page after it stops at the budget (issue #192)
 - `failed` counts pages whose every filename / extension candidate answered an **observed** 404. `inconclusive` counts pages whose probes *threw* instead of answering, so absence was never observed — a network error, or subrequest exhaustion. The two were reported as one under the literal "all candidates 404", which is how pages that were present read as missing (issue #248). A non-zero `inconclusive` is a signal about the run, not about the wiki; the page is retried on the next lap
-- `subrequests` is what the call spent, counted at each call site that issues one. The cron path subtracts it from a run-wide share so one repo's deep wiki cannot starve the repos behind it; this endpoint is its own Worker invocation, so the figure is reported for observability only and no share is applied to it. Note the unit is call sites, not what Cloudflare bills — see the requirements doc before reading it as headroom
+- `subrequests` is what the call spent, counted as the run budget counts it: external and internal requests together (see "Run budget" in the requirements doc). Each call has its own run budget, and stops before a page that no longer fits with the cursor before it, so a call over many changed pages may end below `limit`; call again to continue
 - `exhausted: true` means the invocation ran out of subrequests during the call. The walk stopped there with the cursor unmoved and the reap was skipped, so nothing was recorded as failed or deleted on unverified evidence; call again to continue. On the cron path this ends the whole run and defers the remaining repos untouched (issue #248)
 - `orphansWithheld` counts reap candidates whose content still served (or whose existence probe could not conclude), so the delete was withheld. Non-zero means the `_pages` scrape came back **short of the live wiki** — the pages themselves are intact and were protected, but the enumeration is what to investigate; the worker log names each withheld page (issue #187)
 - verify coverage by comparing `search_docs` rows (`type = 'wiki_doc'`) against the page list at `https://github.com/{repo}/wiki/_pages`
@@ -451,7 +479,7 @@ Operational notes:
 
 - start with `dry_run=true` to size the job. It spends no embedding budget and reports `candidates` over the range it scanned (up to 5000 numbers per call)
 - call it repeatedly, feeding `nextCursor` back in, until `done` is `true`. At the default `limit` a repository missing 900 items takes 60 calls
-- this endpoint **embeds**, unlike the two repairs above, and the ingest fan-out per candidate is expensive: measured at roughly 40 of the invocation's 1000 subrequests (issue #216). The defaults are calibrated to it — `15` is the largest value production completed with `failed: 0`, `25` lost its last candidate on every call, and `50` failed the whole call with `Too many subrequests by single Worker invocation`. Anything above `20` is refused
+- this endpoint **embeds**, unlike the two repairs above, and each candidate spends 2 of the invocation's 50 external requests on Workers Free — the GitHub fetch and the Workers AI embed (issue #216, issue #311). The defaults are calibrated to it — `15` is the largest value production completed with `failed: 0`, `25` lost its last candidate on every call, and `50` failed the whole call with `Too many subrequests by single Worker invocation`. Anything above `20` is refused
 - the `limit` does not have to be exact. The cursor is **held one below the first candidate the call failed to ingest**, so the next call reopens on that number instead of skipping it — an over-generous `limit` costs a wasted call, not a missing item
 - safe to repeat: a number that already carries a `search_docs` row is never fetched, so a re-run of a finished sweep reports `candidates: 0`. A call that fails mid-sweep is resumed from the same `cursor`
 - `absent` counts numbers GitHub answers 404 for — deleted issues, and numbers whose item was transferred out. They stay candidates on every future sweep, which is why a finished repository still reports a small non-zero `candidates`. They do not hold the cursor: nothing will ever ingest them, so holding there would stall the sweep rather than bound a retry
@@ -497,7 +525,11 @@ The release `published` event, metadata synchronization, public access, prerelea
 
 ### `GITHUB_TOKEN not configured`
 
-The worker secret is missing or misconfigured.
+Neither worker secret that can read GitHub (`GITHUB_APP_PRIVATE_KEY`, `GITHUB_TOKEN`) is set.
+
+### `GitHub App installation token unavailable`
+
+`GITHUB_APP_PRIVATE_KEY` is registered, but no token could be obtained. The rest of the line is the reason: an unreadable key, a missing `GITHUB_APP_ID` / `GITHUB_APP_INSTALLATION_ID`, or GitHub's answer (401: the key does not belong to the App, or was deleted; 404: wrong installation ID; 403: the installation is suspended).
 
 ### `POLL_REPOS not configured`
 
@@ -505,7 +537,7 @@ The plain-text variable is missing.
 
 ### GitHub API 401 or 403
 
-The token is expired or missing required scopes.
+The token in use is expired, or lacks a permission or a repository. With `GITHUB_APP_PRIVATE_KEY` registered, check the App installation; otherwise check `GITHUB_TOKEN`.
 
 ### OAuth callback fails
 
@@ -520,4 +552,4 @@ The GitHub App callback URL does not exactly match the worker callback URL.
 
 Migration 0009 must precede these operator endpoints and enable. Default-off ingest and search need no new schema. Keep `DOC_SPARSE_CONTEXT_ENABLED="false"` while preparing. The authenticated `POST /admin/backfill-doc-sparse?repo=owner/repo&type=doc` endpoint defaults to plan; use `apply=true` only after reading the plan and confirming the Time Travel bookmark/recovery scope (full export failed on FTS/virtual tables in the 2026-10-13 operator check; no restore was executed). Process at most 10 sources and 1 MiB decoded source bytes per call, pass the returned `next_cursor` as `cursor`, and examine conflicts/errors before continuing. Use `type=wiki_doc` separately. `POST /admin/doc-sparse-stats?repo=owner/repo&type=doc` reports coverage of indexed prefix owners. See [the complete contract](6-full-sparse-sources.ja.md) for limits and rollout boundaries. Neither operation embeds or changes retrieval.
 
-Send the existing Worker secret value in the `GITHUB_TOKEN` header to both sparse operator endpoints. Authentication requires an exact match and returns 401 for an unset or empty secret. Dedicated tokens and Authorization bearer credentials are rejected. No additional secret provisioning is required. GitHub source acquisition still uses `GITHUB_TOKEN`; existing older admin authentication is unchanged. Keep secret values out of configuration files and chat.
+Send the existing Worker secret value in the `GITHUB_TOKEN` header to both sparse operator endpoints. Authentication requires an exact match and returns 401 for an unset or empty secret. Dedicated tokens and Authorization bearer credentials are rejected. No additional secret provisioning is required. GitHub source acquisition uses the Worker GitHub read token (section 5); existing older admin authentication is unchanged. Keep secret values out of configuration files and chat.

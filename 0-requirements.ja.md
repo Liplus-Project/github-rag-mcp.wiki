@@ -141,7 +141,7 @@ Responsibilities:
 
 `push` はリポジトリ内の全 `.md` ファイルの変更検出に使う。同じ `push` event から per-commit diff も index する（1 commit × N files → N vector、各 vector は commit message + file path + patch を embedding input にする）。これにより削除済みファイルや非 `.md` 拡張子の判断履歴も semantic 検索可能になる。
 
-**`push` 経路の doc 削除**は cron reap と同じ 3 面を teardown する — Vectorize / D1 FTS5 / structured store — それぞれ独立に実行するので、1 面の失敗が他を取り残すことはない（issue #206）。store record は最後に、他の 2 面が落ちたときだけ消す。record が残っていれば doc は cron reap の候補に残るので、部分失敗は次の cron run が片付け、残った行が取り残されることはない（issue #282）。graph edge を teardown しないのも cron reap と同じ理由で、doc vector ID が `doc_edges` の端点になりえないため。cron reap と違い per-run の削除枠は持たない。push payload が自分の削除件数を持っており、蓄積した backlog ではなく event で上限が決まるからである。レスポンスの `deleted` は 3 面すべてが落ちた doc を数えるので、`removed - deleted` が部分失敗の件数として delivery log から読める。cron reap 側の counter は代わりに**試行数**を数えるが、あちらではその counter が ETag hold を制御する budget counter を兼ねているためである。
+**`push` 経路の doc 削除**は cron reap と同じ 3 面を teardown する — Vectorize / D1 FTS5 / structured store — それぞれ独立に実行するので、1 面の失敗が他を取り残すことはない（issue #206）。store record は最後に、他の 2 面が落ちたときだけ消す。record が残っていれば doc は cron reap の候補に残るので、部分失敗は次の cron run が片付け、残った行が取り残されることはない（issue #282）。graph edge を teardown しないのも cron reap と同じ理由で、doc vector ID が `doc_edges` の端点になりえないため（端点はすべて wiki か issue / PR の vector ID）。cron reap と違い per-run の削除枠は持たない。push payload が自分の削除件数を持っており、蓄積した backlog ではなく event で上限が決まるからである。レスポンスの `deleted` は 3 面すべてが落ちた doc を数えるので、`removed - deleted` が部分失敗の件数として delivery log から読める。cron reap 側の counter は代わりに**試行数**を数えるが、あちらではその counter が ETag hold を制御する budget counter を兼ねているためである。
 
 ### 3. Cron Poller
 
@@ -154,7 +154,7 @@ Responsibilities:
 - issue、pull request、release、docs、GitHub Wiki page、issue/PR comments、commit diff の変更を再取得する
 - 一時障害後も store を収束させる
 
-現在の deployment では hourly で 4 つの cron trigger に分けて実行する。各 upsert が Store DO + Vectorize + D1 FTS + AI embed と最大 4 internal fetch を生むため、heavy 同居 (comments + diffs) でも per-Worker subrequest 上限を超える。surface 単独単位で 15 分ずつずらして発火させる:
+現在の deployment では hourly で 4 つの cron trigger に分けて実行する。重い surface は単独単位で 15 分ずつずらして発火させる:
 
 - **`0 * * * *` (light)** — issues / pull requests / releases / docs
 - **`15 * * * *` (comments)** — issue/PR comments のみ
@@ -163,17 +163,34 @@ Responsibilities:
 
 各 invocation は独立した subrequest 予算を持つ。dispatch は `controller.cron` で `handleScheduled` 内で行う。未知の cron 表現は no-op log で silent regression を防止する。
 
+**run 予算.** 1 invocation は予算を 1 つ（`RunBudget`、`src/run-budget.ts`）持ち、歩く全 repository・全 surface で共有する。上限の値はこのファイルの定数（`INVOCATION_LIMITS`）だけにあり、Workers Free に合わせてある。プランを変えたときはここを変える（issue #311）。
+
+| 種別 | Free の上限 | 数えるもの |
+|---|---|---|
+| external | 50 | 外向きの `fetch` すべて（GitHub API、`github.com`、`raw.githubusercontent.com`、App トークンの取得）、リダイレクト 1 回ごと、Workers AI の呼び出し |
+| internal | 1,000 | Durable Object の request、Vectorize の呼び出し、D1 の query |
+| d1 | 50 | D1 の query。`batch()` は 1 と数える。internal にも数える |
+
+external と internal の上限は Cloudflare の文書の値（[Workers limits](https://developers.cloudflare.com/workers/platform/limits/#subrequests)）で、D1 も文書の値（[D1 limits](https://developers.cloudflare.com/d1/platform/limits/)）である。Workers AI・Vectorize・Durable Object がどちらに入るかは文書に書かれていない。本番の記録では決まる: 上限に当たったと観測された 8 run（2026-08-15T03:45Z と、2026-11-30 の 7 run）のすべてで、拒否されたのは「外向き request + Workers AI 呼び出し」のちょうど 51 個目であり、その後も Durable Object・Vectorize・D1 の呼び出しは成功し続けていた。D1 の 50 は守られている形跡が無い（62 query を拒否なしに終えた run がある）が、それでも従う。拒否された FTS5 書き込みは、issue / release / comment / diff の面ではログに出るだけで再試行されないからである。
+
+- **上限の手前で止まる.** 仕事の単位（issue、release、doc、comment、commit、wiki page、削除の各 1 件）は、最悪の費用が残り（小さな予備 `INVOCATION_RESERVE` を除く）に収まるときだけ始める。実際の消費は呼び出しの場所で数える — request は `budget.fetch`、それ以外は binding の包みで数える。それでもプラットフォームに拒否されたら、その run ではそれ以上何も始めない。
+- **先送りで漏れを作らない.** 予算が先送りした仕事は状態を進めない。issue の watermark は先送りした最初の項目の手前に固定し、releases と docs は ETag を据え置き、diff の watermark は取り込みきっていない最初の commit の手前に留まり、wiki の cursor は読んでいない最初の page の手前に留まる。予算に入らない repository は呼び出し自体を行わない。
+- **順序は交代する.** どの cron も `POLL_REPOS` を、1 時間ごとに開始位置を 1 つずらして歩く（`rotateReposForRun`）。N repo なら各 repo は N 時間に 1 度先頭に立ち、いつも後ろになる repo は無い。offset は cron の `scheduledTime` から導くので、何も保存しない。
+- **comment 面は進み具合を保存しない.** 毎 run、その repository で更新が新しい親から読み直す。予算で切れた分はその repository の次の番で読み、repo 単位の fetch 上限が届かない親は webhook 経路に委ねる。
+
+以下の repo 単位の上限はこの予算とは別で、1 つの repository が run を使い切らないためのものである。
+
 **ETag の据え置き.** 条件付き request を出す surface は 3 つある — issue / PR（issues list への `If-None-Match`）、releases（releases list）、docs（repository tree）— そしてこの 3 面は 1 つの規則に従う: **やり残しがある run は、受け取った ETag を保存しない。** やり残しとは retrieval surface に載らなかった項目のことで、理由は問わない — per-run cap が見送った場合も、embed が失敗した場合も同じ。どちらでも項目には retry の印が付き（空の `bodyHash`、または store 側で進んでいない `blobSha`）、次 run がその項目を見に来ることが前提になる。ところが ETag を保存すると、次 run の条件付き request は 304 を返して項目を見る前に return してしまい、印の付いた項目は同じ surface の**無関係な**項目が変更されるまで待たされる。`lastPolledAt` は進めるので、据え置いた run 自体は観測できる。
 
 条件を 3 面それぞれに持たせず 1 つに揃えているのは、面ごとの条件が離れていくからである。releases 面は upsert cap だけを、docs 面は 2 本の cap だけを見ていたため、どちらも embed 失敗では ETag を更新してしまい retry が止まっていた（issue #211）。この一般形に最初に到達したのは issue / PR 面（issue #215）。*据え置き*の実装は releases / docs 面が「直前に保存した ETag を保持」、issue / PR 面が「何も保存しない」だが、この 2 つは等価である。保存済み ETag を送って 200 が返った run は、その surface が既にその ETag と異なることを証明しているので、次の request はどちらの形でも 200 になる。
 
 残りの取り込み surface がこの規則の外にあるのは、書き漏らしではなく構造上の理由である。comment poller は条件付き request を出さない（毎 run 直近の parent を歩き直す）。wiki poller の `etag` watermark 列が持っているのは HTTP ETag ではなく walk の cursor である。
 
-issue / PR poller は `(lastPolledAt, now]` を `updated_at` 昇順で取得する。1 run あたり最大 `MAX_PAGES_PER_RUN` × 100 = 200 件を fetch し、そのうち embed するのは最大 `MAX_EMBEDDINGS_PER_RUN` = 50 件。この surface は commit diff と同じ watermark 不変条件に従う: **その run が retrieval surface に載せられなかった最も古い項目を watermark が追い越さない** — embedding 予算で見送った項目と、embed に失敗した項目の両方が対象。2 つの境界は別物として扱う。fetch がどこまで届いたか（poll 開始時刻、pagination が打ち切られた場合は最後に fetch した項目の `updated_at`）は上限にすぎず、取り込み境界がその下に watermark を留める。留める位置は境界の 1 秒手前で、GitHub の `since` filter が境界の項目自身を再び含むようにするため。
+issue / PR poller は `(lastPolledAt, now]` を `updated_at` 昇順で取得する。1 run あたり最大 `MAX_PAGES_PER_RUN` × 100 = 200 件を fetch し、そのうち embed するのは最大 `MAX_EMBEDDINGS_PER_RUN` = 50 件。この surface は commit diff と同じ watermark 不変条件に従う: **その run が retrieval surface に載せられなかった最も古い項目を watermark が追い越さない** — embedding 予算か run 予算で見送った項目と、embed に失敗した項目のどちらも対象。2 つの境界は別物として扱う。fetch がどこまで届いたか（poll 開始時刻、pagination が打ち切られた場合は最後に fetch した項目の `updated_at`）は上限にすぎず、取り込み境界がその下に watermark を留める。留める位置は境界の 1 秒手前で、GitHub の `since` filter が境界の項目自身を再び含むようにするため。
 
 この pin が無い間、この surface は「fetch 件数 − embed 件数」の速度で取りこぼしていた。旧実装の watermark はどちらの分岐でも見送った項目より**新しい**位置に着地する — batch は昇順なので、予算はいつもその新しい端で尽きる — 一方で見送った項目に付く空の `bodyHash` は retry の印であって、以後どの `since` window もその項目を fetch しない。2026-08-03 の実測で、索引対象 repository の issue / pull request 履歴の約 55% が索引に載っていなかった。欠落が連続した番号帯ではなく散発に見えるのは、脱落が番号順ではなく `updated_at` 順に起きるため（issue #210）。**ETag も同じ条件で書き戻さない**（上記「ETag の据え置き」に従う）。
 
-releases poller は releases list 全体を 1 回の条件付き request で読み、1 repo 1 run あたり最大 `MAX_RELEASE_UPSERTS_PER_REPO_PER_RUN` = 10 件を upsert する。list は有界で毎回全件読み直すため、この面は watermark を持たない。したがって ETag の据え置きがこの面唯一のやり残し機構である。cap が見送った release も、embed に失敗した release も、どちらも空の `bodyHash` で保存され、次 run で拾えるのは ETag を据え置いたからにすぎない（issue #149 / #211）。
+releases poller は releases list 全体を 1 回の条件付き request で読み、1 repo 1 run あたり最大 `MAX_RELEASE_UPSERTS_PER_REPO_PER_RUN` = 10 件を upsert する。list は有界で毎回全件読み直すため、この面は watermark を持たない。したがって ETag の据え置きがこの面唯一のやり残し機構である。cap が見送った release も、embed に失敗した release も、どちらも空の `bodyHash` で保存され、次 run で拾えるのは ETag を据え置いたからにすぎない（issue #149 / #211）。run 予算が先送りした release は書き込まずに残し、これも ETag を据え置く。
 
 commit diff poller は 2-phase 構成:
 
@@ -184,9 +201,9 @@ commit diff poller は 2-phase 構成:
 
 commit 数は phase の消費量を縛れない。1 file の index は worst case で 3 subrequest（D1 FTS mirror 書き込み、store row、および embed batch の按分——1 batch は 2 subrequest を使い、`MAX_EMBEDDING_INPUT_CHARS` が 1 input を 8000 文字＝最大 24000 UTF-8 バイトに切り、endpoint は batch を「input 件数 × 最長 input」で課金するので 2 × 24003 = 48006 が天井 60000 に収まり、1 batch は最低 2 file を載せる）であり、1 commit は最大 300 file を運ぶため、5 commits のコストは 2 桁の幅を持つ。実測された帰結: `POLL_REPOS` の末尾 repo にある 44 file の commit で、embed batch 3 本すべてが `Too many subrequests by single Worker invocation` で拒否された。同じ loop の手前にある repo は正常に index されていた。そして後述の不変条件がその commit で watermark を止める——token 軸が起こしたのとまったく同じ、毎 cron 決定論的に再現する停止が、file 軸で起きた（issue #238）。
 
-そこで diff surface は invocation 予算のうち自分の取り分を明示する: `DIFF_SUBREQUEST_BUDGET_PER_RUN` = Cloudflare が許す 1000 のうち 900。diffs は専用 cron を持つので、この天井を docs / wiki / issue / release と共有はしていない。しかし `POLL_REPOS` の全 repo と両 phase では共有しており、上記の失敗を生んだのはそちらの共有である。`diffFileBudgetPerPhase` は宣言した取り分を `repoCount × 2` で割り、残りを file 数に換算する。literal を固定せず repo list から導出するのは意図的である: `POLL_REPOS` は通常の config commit で増える（issue #233 が 6 番目の repo を追加した）ため、その日の list に合わせた literal は次の追加で天井を超え、しかもその超過は原因となった変更ではなく loop が最後に到達した repo の失敗として現れる。repo list が長く予算を下回るところまで割った場合は 5 file の下限が効く——超過は次の cron が再試行するが、予算 0 は全 diff watermark を恒久的に止める。それはいま取り除こうとしている失敗そのものである。
+`diffFileBudgetPerPhase` は 1 phase の file 数を抑え、1 つの phase が run を使い切らないようにする。internal の上限の 90% を `repoCount × 2` で割り、1 file 3 subrequest として file 数に換算し、5 を下限とする。`POLL_REPOS` は通常の config commit で増えるので（issue #233）、repo list から導出する。この上限の中で、run 予算が commit ごとにさらに縛る — file 数は残りの D1 query 数、embed batch 数は残りの external 数（`maxBatches`）で抑える。
 
-file 予算は 1 commit を複数 run に分割しうる。間引きはしない: 1 run は残っている file の先頭側を index し、次の run は structured store（`GET /diffs`）から index 済み path を読み戻してそこから続ける。この読み戻しが分割を収束させる——これが無いと、上限付きの run が毎 cron 同じ先頭側を再 index し、その commit は永遠に完了しない。読み戻しを行うのは file 数が予算を超える commit だけなので、通常の commit はその判定に subrequest を払わない。またこの読み戻しが store 側エラーで失敗した場合は「まだ何も index されていない」と読むのではなく commit の失敗として扱う。前者は分割を黙って先頭からやり直させてしまう。
+file 予算は 1 commit を複数 run に分割しうる。間引きはしない: 1 run は残っている file の先頭側を index し、次の run は structured store（`GET /diffs`）から index 済み path を読み戻してそこから続ける。この読み戻しが分割を収束させる——これが無いと、上限付きの run が毎 cron 同じ先頭側を再 index し、その commit は永遠に完了しない。読み戻しを行うのは file 数が run に残る file 数か batch 数を超える commit だけなので、通常の commit はその判定に subrequest を払わない。またこの読み戻しが store 側エラーで失敗した場合は「まだ何も index されていない」と読むのではなく commit の失敗として扱う。前者は分割を黙って先頭からやり直させてしまう。
 
 両 phase は同一の watermark 不変条件に従う: **取り込みに成功していない commit を watermark が追い越さない。** commit が「取り込み済み」とみなされるのは、detail 取得が成功し、かつ `processAndUpsertCommitDiff` の failed が 0 で、**さらに未処理の file が残っていない**場合のみ（embedding / Vectorize の失敗は throw ではなく戻り値で報告されるため、戻り値も判定に含める）。判定は dense 側のみを見る: D1 FTS mirror / store row の失敗は pipeline 側で log のみ・failed に計上しない設計で、vector は既に landing 済み・sparse index は reindex で reconcile されるため。mirror 側まで watermark の条件にすると、FTS 側の障害が diff surface 全体を止めてしまう。帰結:
 
@@ -196,9 +213,9 @@ file 予算は 1 commit を複数 run に分割しうる。間引きはしない
 
 トレードオフは liveness で、毎回失敗し続ける commit はその phase の watermark を止める。run log に境界 commit の SHA が出るほか、`POST /admin/diff-watermark`（installation guide 参照）で watermark を手動で移動できる。旧版 poller が取りこぼした期間を再走査させる経路も同じ endpoint。
 
-docs poller は `If-None-Match` 付きの条件付きリクエストで repository tree を読み、保存済みの doc record と差分を取る。blob SHA が動いた entry は re-embed し、store にあって tree に無い entry は削除する。**削除は 3 面を teardown する** — Vectorize / D1 FTS5 / structured store — それぞれ独立に実行するので、Vectorize の失敗が実際に retrieval される D1 行を取り残すことはない。store record は最後に、他の面がすべて落ちたときだけ消す。reap は候補を store から読むので、他の面に行が残ったまま record を消すとその行は二度と回収されず、削除済みの doc が検索に出続けていた（issue #282）。wiki の reap も同じ規則に従う。書き込み側も同様で、FTS5 の upsert が失敗したら doc / wiki の upsert 全体を失敗にする。store は古い版を保持し、次の poll がその page をやり直す。wiki 側の 4 面に対してここが 3 面なのは、doc vector ID が `doc_edges` の端点になりえないため。`indexWikiEdges` が唯一の writer であり、src 側も算出される dst 側も wiki vector ID になる。この不変条件が変わったら、ここに edge の teardown を足すこと（issue #203）。なお削除が届くのは現行の vector ID 世代だけで、移行前世代は構造上到達できず、別経路で掃除する（Vector Store の「移行前世代」を参照）。
+docs poller は `If-None-Match` 付きの条件付きリクエストで repository tree を読み、保存済みの doc record と差分を取る。blob SHA が動いた entry は re-embed し、store にあって tree に無い entry は削除する。**削除は 3 面を teardown する** — Vectorize / D1 FTS5 / structured store — それぞれ独立に実行するので、Vectorize の失敗が実際に retrieval される D1 行を取り残すことはない。store record は最後に、他の面がすべて落ちたときだけ消す。reap は候補を store から読むので、他の面に行が残ったまま record を消すとその行は二度と回収されず、削除済みの doc が検索に出続けていた（issue #282）。wiki の reap も同じ規則に従う。書き込み側も同様で、FTS5 の upsert が失敗したら doc / wiki の upsert 全体を失敗にする。store は古い版を保持し、次の poll がその page をやり直す。wiki 側の 4 面に対してここが 3 面なのは、doc vector ID が `doc_edges` の端点になりえないため。writer は 2 つで、`indexWikiEdges` は src 側も算出される dst 側も wiki vector ID、`indexIssueEdges`（issue #305）は src 側も dst 側も issue / PR の vector ID になる。この不変条件が変わったら、ここに edge の teardown を足すこと（issue #203）。なお削除が届くのは現行の vector ID 世代だけで、移行前世代は構造上到達できず、別経路で掃除する（Vector Store の「移行前世代」を参照）。
 
-**削除の枠.** 削除は 1 repo 1 run あたり `MAX_DOC_DELETIONS_PER_REPO_PER_RUN`（既定 5）で cap する。wiki の削除と同じ guard で、1 件あたり 3 subrequest かかるため、大量削除に対して上限なく回すと light cron の invocation 予算を単独で食い潰し、後ろに並ぶ repo を飢えさせうる — 1 つの PR が `.md` を 66 件削除すれば、その全件が 1 run に集中する。削除済み doc の store 行は消えるので残りの集合は縮む一方であり、drain は単調。したがってこの surface にはやり残しの経路が 4 本あり、**どれが効いても tree ETag は据え置く**（上記「ETag の据え置き」に従う）: fetch 枠は未処理の変更 doc を残し（issue #149）、削除枠は未削除の doc を残し（issue #203）、embed 失敗は store 行が古い `blobSha` を保持したままの doc を残し（issue #211）、削除の部分失敗は store record を残した削除済み doc を残す（issue #282）。
+**削除の枠.** 削除は 1 repo 1 run あたり `MAX_DOC_DELETIONS_PER_REPO_PER_RUN`（既定 5）で cap する。wiki の削除と同じ guard で、1 つの PR が `.md` を 66 件削除すれば、その全件が 1 run に集中する。削除済み doc の store 行は消えるので残りの集合は縮む一方であり、drain は単調。したがってこの surface にはやり残しの経路が 4 本あり、**どれが効いても tree ETag は据え置く**（上記「ETag の据え置き」に従う）: fetch 枠か run 予算は未処理の変更 doc を残し（issue #149 / #311）、削除枠か run 予算は未削除の doc を残し（issue #203 / #311）、embed 失敗は store 行が古い `blobSha` を保持したままの doc を残し（issue #211）、削除の部分失敗は store record を残した削除済み doc を残す（issue #282）。
 
 docs / releases のどちらの loop も、自前の embedding cap を持たない。両者の fan-out cap（各 10）が `MAX_EMBEDDINGS_PER_RUN` = 50 より小さく、embed 件数を構造的に抑えているため、かつて置かれていた guard は到達不能だった。到達不能な分岐は「それも ETag の据え置きを負うべきか」を読み手が判断できない状態を残し、issue #211 の穴が欠陥ではなく曖昧さとして読めてしまう原因になっていた。**この定数関係はテストで検証している**——各 cap の位置のコメントに委ねてはいない。この repo の fan-out cap は実際に調整される（issue #134 は comment fetch cap を 30 から 10 に下げた）ので、50 より上に引き上げた時に、その面の embed 上限が黙って消えてしまうからである。assertion が落ちることは「新しい cap が誤り」という判定ではない。その loop に embedding guard を戻し、見送った項目が ETag を据え置けるよう、その loop の ETag 据え置き条件に組み込む必要がある、という意味である。
 
@@ -206,31 +223,27 @@ wiki poller は `:45` cron 専属で、GitHub Wiki content の唯一の取り込
 
 1. `https://github.com/{repo}.wiki.git/info/refs?service=git-upload-pack` を打って wiki 存在検出（200 = 存在、404 = 無効化済 or 未設置 = skip）。
 2. `/{repo}/wiki/_pages` HTML を scrape して page slug を列挙（`/{repo}/wiki/{slug}` 形式の link を tolerant な regex で拾う、`_pages` / `_history` / `_new` 等の特殊 pseudo-page は除外）。この index には効いてくる癖が 2 つある（issue #184）: `Home` は実在するのに列挙に現れないので無条件で union する。そして slug は page title の**不可逆な**変換で（`E. Li+language` は `E.-Li-language` に routing されるが実ファイルは `E.-Li+language.md`）、link の表示テキストを 2 つ目のファイル名候補として保持する。
-3. 各 page について `https://raw.githubusercontent.com/wiki/{repo}/{name}.{ext}` から raw markup を取得（`name` は title 由来のファイル名を先に、slug を後に試す）。markup 拡張子は probe 順 (`md` → `markdown`) で検出、次回以降は前回ヒット拡張子を再利用して probe を省略。probe 集合を絞ってあるのは意図的で、1 回の miss が invocation の 1000 subrequest を 1 消費するため（issue #130）。
+3. 各 page について `https://raw.githubusercontent.com/wiki/{repo}/{name}.{ext}` から raw markup を取得（`name` は title 由来のファイル名を先に、slug を後に試す）。markup 拡張子は probe 順 (`md` → `markdown`) で検出、次回以降は前回ヒット拡張子を再利用して probe を省略。probe 集合を絞ってあるのは意図的で、1 回の miss が run の external を 1 消費するため（issue #130）。
 
 変更検出は SHA-256 content hash（wiki git smart-HTTP を叩かないと git blob SHA は取れないため、content 直接 hash）。hash 差分のある page だけ re-embed。
 
 **カバレッジ.** page 走査の上限は `MAX_WIKI_FETCHES_PER_REPO_PER_RUN`（既定 20）。page 単位ではなく **HTTP 試行単位**で数えるので、候補を複数持つ page が fan-out で上限を超えることはない。この予算は深い wiki より小さいため、走査は**循環し、保存された cursor から再開する** — 最後に probe した slug を `wiki:{repo}` watermark 行の `etag` 列に置くので、schema 変更は不要。結果として全 page が ceil(pages / 予算) run 以内に到達する。毎 run 列挙の先頭から舐め直す実装が、位置 20 以降を構造的に到達不能にし、77 page の wiki の大半を未索引のまま放置していた（issue #184）。`MAX_WIKI_EMBEDDINGS_PER_RUN`（既定 30）は別軸のまま — Workers AI の embed 予算の上限であって、走査の上限ではない。
 
-**run 全体の予算.** 上に挙げた予算はすべて *repo 単位* である。wiki cron は 1 invocation の中で `POLL_REPOS` を全て歩くので、各 repo は個別には規約を守る一方、その総和を見る主体がいなかった — そして Cloudflare が課金するのは総和のほうである。2026-08-15T03:45Z の tick で観測: 5 つの repo は正常に索引され、6 つ目は raw content probe が全て `Too many subrequests by single Worker invocation` で弾かれ、誰も見ていない page について 8 件の failure を記録した。枯渇は loop が最後に到達した repo が一身に受ける。これは loop の性質であって、その repo の性質ではない。そこで `WIKI_SUBREQUEST_BUDGET_PER_RUN` が invocation に対するこの surface の取り分を宣言し、`wikiFetchBudgetForPass` がその残りを pass の fetch 上限へ変換し、`runWikiSurfaces` が各 pass の *実測* 消費を差し引いてから次の repo を通す。除算ではなく減算である — diff surface の `diffFileBudgetPerPhase` が除算なのは phase の費用が repo ごとに事前に確定するからで、wiki の走査費用は走らせてみるまで分からない。おかげで変更が無かった repo は取り分をほぼ丸ごと後続へ渡す。残予算が pass を賄えなくなった時点で、以降の repo は**呼び出し自体を行わない** — cursor は前 run が残した位置のまま据え置かれ、次の invocation がそこから再開する。深い wiki 1 つが repo 単位の fetch 予算に対して既に持っていた「上限に達したら cursor を残して正常終了」という挙動を、run 全体の軸へ持ち上げた形である。reap の予算は消費した分を全額計上する一方、admission では意図的に確保 *しない* — 取り分 250 に対して repo ごとの最悪値 50 を先取りすると、reap がほとんど何もしない通常時にも全 pass へ課税することになり、何も起きていない run で repo を先送りしてしまう。
+**run 全体の予算.** 上に挙げた予算はすべて *repo 単位* で、`POLL_REPOS` 全体の総和は run 予算（前述）が縛る。pass は、存在の probe・`_pages` の scrape・先頭 page を賄えるときだけ始める。walk は収まらなくなった最初の page の手前で、cursor をその手前に置いたまま止まる。reap も同じように省略するか途中で止める（候補集合は縮む一方なので、見送りに費用は無い）。始められない repository は呼び出さず、cursor は前 run が残した位置のままになる。
 
-**この会計単位は Cloudflare の課金単位ではなく、取り分だけでは観測された事象を直せない.** 定数は call site から読み取ったもので、`fetch` 1 回・Durable Object 往復 1 回・D1 statement 1 本・Vectorize 呼び出し 1 回・Workers AI 呼び出し 1 回をそれぞれ 1 として数えている。ここから 2 つのことが従う。重要なのは 2 つ目である。1 つ目は差の存在: この単位では、6 つ目の repo の最初の probe が例外を投げた時点の消費は約 70（全 page 未変更の場合）から約 292（全 page 再 embed の場合）の間であり、文書化された上限 1000 には遠い。poller 側から見えるものでこの差は説明できず、少なくとも 1 つの binding がこの会計の 1 より高く課金されている。Workers は実行時に消費量を数える手段を提供していないので、**このファイルのどの定数も実際の上限に対して較正できない**。2 つ目は、上の幅が計測誤差ではなく費用プロファイルそのものだという点: 未変更の page は embed fan-out が hash 比較の後で加算されるため fetch 試行分しか課金されない。つまり索引済みの wiki に対する定常運転の run は、同じ page 数の bulk import に比べてごく僅かしか消費しない。**定常状態のプロファイル —— 毎時 cron の通常の姿であり、実際に例外を投げたときの姿 —— では、取り分 250 は何も先送りせず、run は失敗したときと全く同じ順序で進む。** したがって取り分が縛るのは bulk import の形（fetch した page ごとに embed fan-out が乗るため、数 repo で 250 に達する）であって、報告された failure に対処する機構ではない。`DIFF_SUBREQUEST_BUDGET_PER_RUN` が 900 なのは diff surface の per-file 見積もりが実測された reject に対して導出されているからで、この surface にはその導出が無い以上、値は観測された幅の中での判断であって較正ではない。この否定的な結果は回帰テストで固定してあり、黙って成り立たなくなることはない。
-
-**では何が対処しているか: 壁は観測できる.** 上に挙げた予算はすべて見積もりだが、上限に到達したこと自体は見積もりではない — binding が例外を投げ、しかも自分の名前を名乗る。これは推測ではなく計測である。枯渇は invocation スコープかつ終端的で、1 つの subrequest が拒否された後は同じ invocation の後続も全て拒否される。観測された run が probe ごとに例外を投げ続け、walk がそれを page の failure として記録し続けたのはそのためである。よって最初に検知した時点で run を終了する。probe 中だった page は未観測のまま cursor を動かさず、reap は丸ごと省略し（その probe も同じ壁に当たるうえ、候補集合は縮む一方なので見送りに costs は無い）、残りの repo は全て未接触で先送りする。これで**できない**のは *最初の* 拒否を防ぐことで、それが検知イベントそのものだからである。したがって「ログに `Too many subrequests` が出ない」という字義どおりの達成は、binding ごとの実費用を知らない限り不可能である。達成されるのは、1 回の拒否が「loop が最後に到達した repo における偽の page failure の連鎖」に変わらなくなることである。
-
-**処理順は run ごとに回転する.** run 全体の予算を list 順に消費すると、痩せるのは毎 cron 同じ最後尾である — 溢れだけを止めた元の欠陥そのもので、結果を決めるのは依然として loop 上の位置になる。`rotateReposForRun` が tick によって走査順をずらすので、毎時 cron と N repo なら各 repo は N 時間に 1 度先頭に立ち、予算枯渇で先送りされた repo は後続の tick で早い位置に回る。offset は保存せず cron の `scheduledTime` から導出するため watermark を必要とせず、同じ tick に対しては決定的である。
+**それでも上限に当たったとき.** binding は例外を投げて自分の名前を名乗り、枯渇は invocation の終わりまで続く。よって最初に検知した時点で run を終了する。probe 中だった page は未観測のまま cursor を動かさず、reap は丸ごと省略し、残りの repo は全て未接触で先送りする。存在の probe が枯渇で失敗したときは「wiki なし」と読まない（issue #248、issue #311）。
 
 **観測した miss と観測していない miss は別のカウンタ.** 候補が全て 404 を返した page は観測であり `failed` に計上する。probe が *例外を投げた* page は観測ではなく — subrequest 枯渇は例外を投げる — `inconclusive` に計上する。両者は "all candidates 404" という同一の文言で報告されており、実在する 8 つの page が「無い」と読めたのはそのためである。`inconclusive` でも cursor は前進させる。その page は次の周回で再試行される一方、cursor を留めると恒久的に到達できない page 1 つが walk 全体を停止させうるからである。
 
-**先頭 page では予算より候補リストを優先する.** 予算切れで打ち切った probe は「404 を観測した」ことにはならないので、walk は cursor を進める**手前**で break し、その page を次の pass に持ち越す（issue #185）。これが自己修復するのは、次の pass がその page の候補リストを最後まで払える場合だけで、予算が 1 page の候補数を下回ると同じ page を永久に probe し直し、walk は前進しない（issue #192）。そこで、その pass でまだ 1 page も visit していない間は候補リストを予算より優先する — 先頭 page は必ず候補を試し切り、そこでの miss は候補を全て観測した上での 404 なので failure として計上し cursor も前進させる。2 page 目以降は従来どおり厳密に予算で打ち切る。超過は 1 page の候補数 - 1 が上限（最大 3 subrequest）で、pass ごとに 1 回だけ。pass の `fetches` が予算を超えうる唯一のケースでもある。これを吸収するのは、この文がかつて引き合いに出していた文書上の invocation 上限ではなく、後述の run 全体の取り分が持つ余裕である。そもそも取り分が 1 page 分を賄えない pass は admission されない。
+**先頭 page では予算より候補リストを優先する.** 予算切れで打ち切った probe は「404 を観測した」ことにはならないので、walk は cursor を進める**手前**で break し、その page を次の pass に持ち越す（issue #185）。これが自己修復するのは、次の pass がその page の候補リストを最後まで払える場合だけで、予算が 1 page の候補数を下回ると同じ page を永久に probe し直し、walk は前進しない（issue #192）。そこで、その pass でまだ 1 page も visit していない間は候補リストを予算より優先する — 先頭 page は必ず候補を試し切り、そこでの miss は候補を全て観測した上での 404 なので failure として計上し cursor も前進させる。2 page 目以降は従来どおり厳密に予算で打ち切る。超過は 1 page の候補数 - 1 が上限（最大 3 subrequest）で、pass ごとに 1 回だけ。pass の `fetches` が予算を超えうる唯一のケースでもある。pass は、run 予算がその候補リスト全体を賄えるときだけ始まる。
 
 **周回の完了.** 2 本目の watermark 行 `wiki-lap:{repo}` が *lap anchor* — 現在の周回がどの slug の次から始まったか — を保持する。pass は anchor の直前の page に到達した時点、つまり cursor が一周して戻ってきた時点で `wrapped: true` を返し、anchor はその page へ移動して次の周回がその次から始まる。これが admin endpoint の `done` を到達可能にしている。「この 1 回の pass で全 page を踏破した」という意味では、1 pass の fetch 予算より page 数が多い wiki で真になりようがなく、「`done` まで呼び続けろ」という手順に停止条件が無かった（issue #188）。anchor は保存した index ではなく slug 順で解決するので、周回の途中で page が増減しても desync しない。`cursor=` を明示指定した場合はその地点から新しい周回を開始する。
 
 **孤児の削除.** 現在の `_pages` index に無い page は Vectorize / D1 FTS5 / graph edge table / structured store から削除する。候補集合は structured store **と** 実際の `search_docs` 行の和集合。store から消えているのに index には残っている page は store だけを見る差分からは見えず、これが改名済み 8 page を数ヶ月間 search から引ける状態で残した原因だった（issue #184）。影響範囲は 4 つの guard で抑える — `_pages` index が読めなかった run では削除を完全に skip（空の slug 集合は「全部消えた」ではなく「こちらが盲目」の意）、残った候補は削除前に 1 件ずつ実在を probe する（下記）、1 repo 1 run あたり削除は `MAX_WIKI_DELETIONS_PER_REPO_PER_RUN`（既定 5）・probe は `MAX_WIKI_REAP_PROBES_PER_REPO_PER_RUN`（既定 15）と枠を分けて cap、各 surface は独立に teardown して Vectorize の失敗が実際に retrieval される D1 行を取り残さないようにする。
 
-**削除前の実在確認.** index が読めなかった場合の guard が守るのは列挙の**全面**失敗。**部分**失敗 — `_pages` が実際より少ない page を返す — は集合のレベルでは本物の削除と区別がつかず、実在する page が削除候補に混入する。1 run 5 件の cap は速度を落とすだけで、cron が繰り返す以上は止まらない。そこで確認を集合の外へ出し、page 本体に問い合わせる。候補ごとに raw content を fetch し、候補となる全 extension で 404 を実際に観測した場合にのみ削除を許可する（issue #187）。200・ネットワークエラー・その他の status はいずれも削除を見送り、`orphansWithheld` として報告する。見送りが deadlock を作ることはない — 本当に削除された page は 404 を返し続けるので、後続の run で消える。判定は page 単位なので、正当な大量削除は従来どおりの速度で進む。probe の宛先は `raw.githubusercontent` であって、描画側の `github.com/{repo}/wiki/{slug}` ではない。2026-08-01 の実測では、存在しない page は wiki の root へ 302 redirect して 200 に着地するため、不在を報告できない。コストは候補 1 件あたり extension 数（`md` / `markdown`）以下の subrequest で、walk の fetch 予算とは別枠、probe 枠によって 1 repo 1 run あたり 30 で頭が止まる。**見送りが消費するのは probe 枠であって削除枠ではない。** 削除枠に付けても索引の正しさは保たれるが、drain が止まる — 候補リストは安定ソートされているので、列挙が短いままの間は同じ見送り候補が毎 run 削除枠を埋め、その後ろに並ぶ「本当に削除された page」は列挙が回復するまで到達すらされない（issue #197）。そこで loop は候補リスト全体を走査し、どちらかの枠が尽きた時点で打ち切る。`orphansDeferred` は「削除枠から溢れた数」ではなく「この run で到達しなかった候補数」を表す。guard 導入前から変わらない残余の穴: title 由来のファイル名で保存された page（`E.-Li-language` → `E.-Li+language.md`）は自分の slug に対して 404 を返すが、そのファイル名を運ぶ link text は、当の page が欠けている列挙の中にしか存在しない。別軸として、候補数が索引済み page 数の半分に達した run では警告ログのみを出す — 比率では大量整理と列挙の欠損を区別できないので何も決定させず、run の形を読める状態にするだけに留める。
+**削除前の実在確認.** index が読めなかった場合の guard が守るのは列挙の**全面**失敗。**部分**失敗 — `_pages` が実際より少ない page を返す — は集合のレベルでは本物の削除と区別がつかず、実在する page が削除候補に混入する。1 run 5 件の cap は速度を落とすだけで、cron が繰り返す以上は止まらない。そこで確認を集合の外へ出し、page 本体に問い合わせる。候補ごとに raw content を fetch し、候補となる全 extension で 404 を実際に観測した場合にのみ削除を許可する（issue #187）。200・ネットワークエラー・その他の status はいずれも削除を見送り、`orphansWithheld` として報告する。見送りが deadlock を作ることはない — 本当に削除された page は 404 を返し続けるので、後続の run で消える。判定は page 単位なので、正当な大量削除は従来どおりの速度で進む。probe の宛先は `raw.githubusercontent` であって、描画側の `github.com/{repo}/wiki/{slug}` ではない。2026-08-01 の実測では、存在しない page は wiki の root へ 302 redirect して 200 に着地するため、不在を報告できない。コストは候補 1 件あたり extension 数（`md` / `markdown`）以下の subrequest で、walk の fetch 予算とは別枠だが run 予算の内側で、probe 枠によって 1 repo 1 run あたり 30 で頭が止まる。**見送りが消費するのは probe 枠であって削除枠ではない。** 削除枠に付けても索引の正しさは保たれるが、drain が止まる — 候補リストは安定ソートされているので、列挙が短いままの間は同じ見送り候補が毎 run 削除枠を埋め、その後ろに並ぶ「本当に削除された page」は列挙が回復するまで到達すらされない（issue #197）。そこで loop は候補リスト全体を走査し、どちらかの枠が尽きた時点で打ち切る。`orphansDeferred` は「削除枠から溢れた数」ではなく「この run で到達しなかった候補数」を表す。guard 導入前から変わらない残余の穴: title 由来のファイル名で保存された page（`E.-Li-language` → `E.-Li+language.md`）は自分の slug に対して 404 を返すが、そのファイル名を運ぶ link text は、当の page が欠けている列挙の中にしか存在しない。別軸として、候補数が索引済み page 数の半分に達した run では警告ログのみを出す — 比率では大量整理と列挙の欠損を区別できないので何も決定させず、run の形を読める状態にするだけに留める。
 
-**即時復旧.** `POST /admin/backfill-wiki?repo=owner/repo[&limit=N][&cursor=SLUG]` が同じ pass を明示予算（1..40、既定 20）で即時実行する。cron と cursor を共有するので互いに前進させ合う。response の `done: true` まで繰り返し呼ぶ — 1 周に必要な呼び出し回数は 1 回ではなく ceil(pages / limit) 回。`cursor=`（空）を渡すと列挙の先頭から walk（と周回）をやり直す。各 call は独立した Worker invocation なので、それぞれ独自の subrequest 予算を持つ。
+**即時復旧.** `POST /admin/backfill-wiki?repo=owner/repo[&limit=N][&cursor=SLUG]` が同じ pass を明示予算（1..40、既定 20）で即時実行する。cron と cursor を共有するので互いに前進させ合う。response の `done: true` まで繰り返し呼ぶ — 1 周に必要な呼び出し回数は 1 回ではなく ceil(pages / limit) 回。`cursor=`（空）を渡すと列挙の先頭から walk（と周回）をやり直す。各 call は独立した Worker invocation なので、それぞれ独自の run 予算を持ち、`limit` の手前で止まることがある。
 
 ### 4. Embedding Pipeline
 
@@ -363,15 +376,16 @@ Durable Object + SQLite は次の structured record を保持する。
 
 ### 8. Graph Index（opt-in, D1 `doc_edges`）
 
-判断知（Decision Structure = wiki の kebab エントリ）の関係を索引化する additive なグラフ層。dense（Vectorize）/ sparse（FTS5）に並ぶ第3の surface だが、**既定では retrieval から読まれない**。
+2 種類の関係を索引化する additive なグラフ層。判断知（Decision Structure = wiki の kebab エントリ）同士の言及と、Issue / PR 本文の `## Related Issues` に書かれた型付きの関係（issue #305）である。dense（Vectorize）/ sparse（FTS5）に並ぶ第3の surface だが、**既定では retrieval から読まれない**。Liplus-Project/liplus-language#2257 以降、新しい判断は wiki ではなく Issue のコメントと `## Related Issues` に残る。既存の wiki は読み取り専用として残るので、その言及エッジも残す。
 
-- **スキーマ**: `doc_edges(src_vector_id, dst_vector_id, repo, src_slug, dst_slug, edge_kind, updated_at)`（`migrations/0002_graph_edges.sql`）。src/dst は wiki の決定的 vector_id（`wikiDocVectorId`）。
-- **エッジ抽出**: wiki ページ index 時（`processAndUpsertWikiDoc`）、同 repo の既知 wiki slug が本文に出現したら A→B の "mention" エッジを生成（`src/graph.ts` の `indexWikiEdges`）。**決定的 slug-match（LLM 不要・ロスなし）**。dst は計算で求まるので未 index でも記録可（dangling 可）。typed（supersede/depend/conflict）は将来スコープ。
+- **スキーマ**: `doc_edges(src_vector_id, dst_vector_id, repo, src_slug, dst_slug, edge_kind, updated_at)`（`migrations/0002_graph_edges.sql`）。src/dst は決定的 vector_id で、言及エッジは wiki の vector_id（`wikiDocVectorId`）、関係エッジは issue / PR の vector_id（`vectorId`）。2 つの由来が端点の方式を共有することはない。`edge_kind` は元から自由文字列の列なので、スキーマ変更は要らなかった。
+- **エッジ抽出**: wiki ページ index 時（`processAndUpsertWikiDoc`）、同 repo の既知 wiki slug が本文に出現したら A→B の "mention" エッジを生成（`src/graph.ts` の `indexWikiEdges`）。**決定的 slug-match（LLM 不要・ロスなし）**。dst は計算で求まるので未 index でも記録可（dangling 可）。
+- **関係エッジ（issue #305）**: Issue / PR 本文が embed されたとき（cron poller の `processIssues` と `issues` / `pull_request` webhook、どちらも `embedded: true` のとき）、`indexIssueEdges` がその item から出るエッジを今の本文の宣言で置き換える。対象範囲は `## Related Issues` 見出しから次の見出しまでで、コードフェンスの中は読まない。`- <relation>: <owner/repo>#<n> — ...` か `- <relation>: #<n> — ...` の形の行 1 つが 1 本のエッジになり、`edge_kind` は関係ラベルそのもの。読むラベルは `similar` / `previously-solved` / `failed-approach` / `supersedes` / `depends-on` の 5 つだけで、それ以外の語は関係ではないのでエッジを作らない。`#<n>` だけなら元の Issue と同じリポジトリとして扱い、大文字小文字だけ違うリポジトリ名は元の表記にそろえる。自分自身への参照は捨てる。主キーが (src, dst) なので、同じ相手を 2 行で書いたときは先の行の関係を残す。`src_slug` / `dst_slug` は `owner/repo#n`、行の `repo` は元の Issue のリポジトリ（相手が別リポジトリでも同じ）。抽出は文字列の照合だけで、LLM は使わない。本文の編集で行が変わったり消えたりすれば、同じ delete-then-insert で古いエッジが消える。メタデータだけの変更ではエッジに触れない。エッジの書き込みは wiki の言及エッジと同じく best-effort で、失敗はログに残すが取り込み自体は失敗にしない。
 - **traversal**: `queryNeighbors` が `WITH RECURSIVE`（標準 SQLite、拡張不要）で seed の 1–2 hop neighbor を無向に辿る。
 - **retrieval 統合**: `search` の `graph_expand`（既定 false）/ `graph_hops`（既定 1）。true の時のみ、RRF 後の最終結果を seed に neighbor を辿り、関連 wiki ページを **独立した軸**として返す — `results` とは別の `graph_results` 配列であり、`results` には混ぜない（issue #234）。**false の時は既存挙動と完全同一（回帰なし）で、`graph_results` フィールド自体が存在しない**。
 - **軸の分離（issue #234）**: 関係性軸には関連度スコアが無い。`doc_edges` にエッジ重みは無く、走査は hop 順のみだからである。単一順位へ融合するには共通尺度が要るため、以前は `score: 0` を付けて `results` の末尾に置いていた。消費側からはそれが「ランカーが 0 と評価した候補」と区別できず、結果として関係性由来の候補は順位競争に参加できなかった。対処はスコアの新設ではなく融合の停止である。独立した配列の中では `graph_hop` 昇順が軸内順序として十分に意味を持つ（1 hop は 2 hop より近い）ので、共通尺度は不要になる。この軸の要素は識別情報と `graph_hop` / `graph_from` を持ち、スコア系フィールドは**持たない** — スコアが無いことは 0 点ではない。`count` はキーワード軸の件数、`graph_neighbors` は関係性軸の件数を数える。消費側の triage 指針は tool description に明記する — 両軸に出現＝独立した二経路の一致で最優先、キーワードのみ＝語の一致、関係性のみ＝語彙は一致しないが構造的に近い。一般化すると、**単一の融合済みランキングには軸ごとの健全性を報告する場所が無い**。日本語句クエリで sparse 側が候補ゼロになる事象（#180）が `fusion` を単一ランカーに切り替えて初めて検出されたのと同じ性質である。
-- **delete fan-out**: wiki ページ削除時に `deleteEdgesForVector`（当該 vector を端点に持つエッジを除去）。repository docs 側の削除はこれを呼ばない — doc vector ID はここの端点になりえないため（issue #203）。
-- **backfill**: `POST /admin/backfill-edges?repo=owner/repo`（GITHUB_TOKEN ヘッダ）。既存 index 済み wiki の content から一括抽出（GitHub 再取得不要）。
+- **delete fan-out**: wiki ページ削除時と、`issues` / `pull_request` webhook の `deleted` 配信時（issue #305）に `deleteEdgesForVector`（当該 vector を端点に持つエッジを両方向とも除去。自分から出るエッジと、他の item から自分へ向くエッジ）。repository docs 側の削除はこれを呼ばない — doc vector ID はここの端点になりえないため（issue #203）。
+- **backfill**: `POST /admin/backfill-edges?repo=owner/repo`（GITHUB_TOKEN ヘッダ）。既存 index 済み wiki の content から一括抽出（GitHub 再取得不要）。関係エッジはこの対象外で、issue #305 より前に index された Issue / PR は次に本文が変わったときにエッジが入る。
 - **評価**: 本番 ship 後の実運用観測（judgment-learning が関連判断を拾えるか）。offline eval harness は作らない。
 
 ## Retrieval Model
@@ -573,6 +587,27 @@ Requirements:
   OAuth flow で要求する localhost callback URI を全て含む場合だけ再利用し、
   含まない場合は authorization 前に client registration を置き換える
 
+### Worker の GitHub 読み取り（issue #309）
+
+Worker 自身の GitHub 読み取り（cron poller、push webhook、管理用の修復 endpoint）は、
+個人ではなく組織に属する token を使う。個人アカウントが使えなくなっても索引を止めない
+ためである。
+
+| 項目 | 要求 |
+|---|---|
+| token | 組織所有の GitHub App のインストールトークン。Worker が App の JWT（RS256、WebCrypto）に署名し、`POST /app/installations/{id}/access_tokens` で交換する |
+| 設定 | `GITHUB_APP_ID` と `GITHUB_APP_INSTALLATION_ID` は `[vars]`（秘密ではない）。`GITHUB_APP_PRIVATE_KEY` は Worker secret。GitHub が発行する PKCS#1 の PEM を変換せずに使え、PKCS#8 も使える |
+| 鍵が未登録 | 本 issue 以前と同じく `GITHUB_TOKEN` で読む |
+| 鍵が登録済みで token を取得できない | エラーをログに出し、その読み取りは失敗する。`GITHUB_TOKEN` へは切り替えない。空や読めない鍵、ID の欠落も取得できない扱い。cron は失敗した 1 回の request で、どの repository にも進まず終わる。wiki cron は GitHub API を読まないので影響を受けない。push webhook と管理呼び出しは、GitHub のエラーのときと同じく読み取り単位で失敗する |
+| cache | isolate のメモリだけに置き、失効の 5 分前まで使い回す（token の寿命は 1 時間）。KV、D1、Durable Object、ログ、応答には書かない |
+| subrequest | 成功する token request は 1 invocation あたり最大 1 回で、run 予算に数える。失敗した request は、本来の読み取りの代わりに数える |
+| 対象外 | MCP tool の GitHub 読み取りは、サインインした利用者の OAuth token のまま。管理 endpoint の認証は `GITHUB_TOKEN` ヘッダの完全一致のままで、専用の secret は作らない（issue #286） |
+
+GitHub はこれらの一覧に `Vary: Authorization` を返し、同じ一覧でも token の有無で ETag が
+変わった（2026-11-30 に観測。インストールトークン同士の比較はしていない）。このため token が
+更新されると、保存した ETag が一致しなくなることがある。その場合は 304 で済むところが通常の
+応答になる。予算はもともと通常の応答を前提に数えており、retry の規則も 304 に依存しない。
+
 ### Bridge OAuth recovery（issue #250）
 
 ローカル bridge は credential を取得するたびに共有 token ファイルを読み、別の
@@ -611,7 +646,7 @@ URL 形式の `client_id` に対する担当の分担:
 | 応答ヘッダーまでの 10 秒 timeout | ライブラリ |
 | 本文を含む取得全体の上限 15 秒 | Worker（`withClientMetadataDeadline`）。authorize、callback、token |
 | authorize、callback、token を合わせて `CF-Connecting-IP` ごとに 1 分 10 回。超えると `429` と `Retry-After: 60`（`src/rate-limit.ts`）。Worker 自身の文書、登録済み `client_id`、形式で拒否した URL は数えない | Worker（`clientMetadataGate`） |
-| userinfo、fragment、dot segment（`%2e` を含む）、空白、制御文字、バックスラッシュを含まないこと。2048 文字以下。既定 port のみ。host は DNS 名で、IP literal、単一ラベル、特殊用途名ではないこと。満たさなければ取得しない。`client_id` を署名なしの `state` から得る callback にも適用する | Worker（`isFetchableClientIdUrl`） |
+| userinfo、fragment、dot segment（`%2e` を含む）、空白、制御文字、バックスラッシュを含まないこと。2048 文字以下。既定 port のみ。host は DNS 名で、IP literal、単一ラベル、特殊用途名ではないこと。満たさなければ取得しない。callback でも、完了処理が文書をもう一度取得する前に適用する | Worker（`isFetchableClientIdUrl`） |
 | `client_name` があること、`token_endpoint_auth_method` が `none`、`authorization_code` と `code` を宣言していること | authorize で Worker（`isUsableMetadataClient`） |
 | 失敗は理由によらず authorize と callback で `400 invalid_client`、token で `401 invalid_client`、説明文は一律。URL が失敗した理由を返さない | Worker |
 | 同じ文書 URL への後からのログインで既存 grant を取り消さない。全インストールが同じ URL を共有するため（`revokeExistingGrants: false`）。登録済み client は既定のまま | Worker |
@@ -625,8 +660,6 @@ URL 形式の `client_id` に対する担当の分担:
 - cache は `cf.cacheEverything` で、有効な文書に限らない（draft §5.2 はエラーと不正な文書の cache を禁じる）。修正した文書の反映が cache の寿命まで遅れることがある。
 - Content-Type を確認しない。文書の `client_secret` は拒否せず無視する。`grant_types` は token endpoint で強制しない。
 - loopback の redirect URI は任意の port で一致する（RFC 8252 §7.3、`localhost` にも適用）。draft §4.2 の完全一致より緩い。
-
-取得の外にある既存の問題: client や redirect URI の host を見せる同意画面が無く（draft §8.5、MCP security considerations）、`state` に署名が無い。誰でも redirect URI を登録できる DCR も同じなので、CIMD で新しい経路は増えない（issue #302）。
 
 ブリッジ用の文書は Worker 自身が `GET /oauth/client-metadata.json` で配信し、`client_id` は
 `<issuer の origin>/oauth/client-metadata.json` になる。リポジトリや GitHub Pages に置く案と
@@ -651,6 +684,63 @@ ephemeral port で待つので静的な文書には列挙できず、`localhost`
 
 refresh 中に文書の取得に失敗すると `invalid_client` が返り、ブリッジは他の refresh 失敗と同じく
 新しい browser flow に進む。そこで手順 1 がもう一度走る。
+
+
+### 同意画面と署名付き state（issue #302）
+
+redirect URI は誰でも登録でき（DCR）、文書に書ける（CIMD）。GitHub App を認可済みの利用者は、
+GitHub が何も表示せずに callback へ戻す。このため変更前は、`/oauth/authorize` の URL を開くだけで、
+登録された任意の redirect URI に認可 code が渡った（2026-11-29 に本番で再現。issue を参照）。
+修正では、要求と GitHub の間にこの Worker のページを置き、`state` をそれを見たブラウザーに束縛する。
+
+流れ:
+
+1. `GET /oauth/authorize` はこれまでどおり要求を検証する。ライブラリの解析と、URL 形式の
+   `client_id` には上の表の確認。client が無い、または登録済み client の redirect URI が未知か
+   未指定なら `400 invalid_request`。有効な要求には `GET /oauth/consent?request=<token>` への
+   `302` を返し、GitHub へは送らない。
+2. `GET /oauth/consent` は、client 名（client の申告で未確認と明示）、URL 形式の client なら
+   `client_id` の host、redirect URI の host とその下に URI 全体を表示する。loopback の
+   redirect（`localhost`、`*.localhost`、`127.0.0.0/8`、`[::1]`）には、認可がこのコンピューター上の
+   プログラムに渡るという警告を付ける（MCP 2026-07-28 security considerations の Localhost
+   Redirect URI Risks、draft §8.5）。web の redirect には host を名指しする警告を、http(s) 以外の
+   scheme には scheme を示す。
+3. `POST /oauth/consent` は `decision=approve` のときだけブラウザーを GitHub へ送る。それ以外は
+   client の redirect URI へ `error=access_denied` と client の `state` を付けて戻し（RFC 6749
+   §4.1.2.1）、code は出さない。
+4. `GET /oauth/callback` は、手順 3 で同じブラウザー向けに署名した `state` だけを受け付ける。
+   それ以外は GitHub の code を使う前に `400 Invalid state parameter` で拒否する。
+
+token と束縛:
+
+| 項目 | 値 |
+|---|---|
+| 形式 | `v1.<base64url の JSON payload>.<"v1.<payload>" の HMAC-SHA256 を base64url>` |
+| 鍵 | `GITHUB_CLIENT_SECRET` から HKDF-SHA256、info は `github-rag-mcp oauth state v1`。新しい secret は要らない。GitHub の client secret を入れ替えると、進行中の flow だけが無効になる |
+| payload | 種別（ページの token は `consent`、GitHub の `state` は `github`。互いの代わりには通らない）、ブラウザー cookie の SHA-256、各手順から 10 分の期限、解析済みの認可要求、同意 token には表示用の client 名 |
+| ブラウザー cookie | `__Host-github-rag-mcp-oauth`、32 バイトの乱数、`Secure; HttpOnly; SameSite=Lax; Path=/`、`Max-Age=3600`、手順ごとに再設定。既存の値は使い回すので、同じブラウザーで並行する flow はどれも完了する。`Lax` なのは、GitHub が callback へ cross-site の top-level GET で戻すため |
+| サーバー側の状態 | 無い。完了で grant を作るまで何も書かない |
+
+同意画面は `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline';
+frame-ancestors 'none'; base-uri 'none'`、`X-Frame-Options: DENY`、`Cache-Control: no-store`、
+`Referrer-Policy: no-referrer` を付けて返す。手順 1 と 3 の redirect にも後ろの 2 つを付ける。
+cross-site の form 送信には `SameSite=Lax` の cookie が付かないので束縛で落ち、clickjacking には
+埋め込みの拒否で備える。`form-action` は付けない。ブラウザーは送信後の redirect にも適用し、その
+行き先は GitHub か client の redirect URI だからである。
+
+範囲外:
+
+- 攻撃者の host を示したページで利用者が承認すれば、code はそこへ渡る。防御はこのページであり、
+  client 名は client が選ぶものなので、そう明示している。
+- 承認は認可のたびに求める。以前の承認は覚えない。
+- デプロイをまたいで進行中の flow は旧来の署名なし `state` を持つので、callback で一度拒否される。
+  もう一度サインインすれば通る。既存の grant、token、登録済み client には影響しない。
+- callback は引き続き上の表の CIMD gate を通す。完了処理が文書をもう一度取得し、その取得も数えるため。
+
+authorize は受け付けた要求に引き続き `302` を返すので、ブリッジの事前確認（上の client の選び方の
+手順 1）はこれまでどおり受理を読み取り、公開済みのブリッジも文書を選び続ける。事前確認は redirect を
+追わず、cookie は受け取って捨てる。同意画面のキャンセルは `error=access_denied` としてブリッジに届き、
+ブリッジは認可の失敗として報告する。
 
 ## Storage Rules
 
@@ -741,7 +831,7 @@ source の `docs/_Sidebar.md` は既存 Feedback Memory EN/JA ページを参照
 
 #284 は既定 off の保存・operator 基盤を追加する。[全文 sparse source 契約](6-full-sparse-sources.ja.md)に従い prefix corpus、既定検索、graph、vector 数を維持する。matched 検索は #281 の別作業。
 
-sparse operator の 2 経路は既存 Worker secret と `GITHUB_TOKEN` ヘッダの完全一致で認証し、secret が未設定・空なら401。専用 token と Authorization bearer は受け入れない。GitHub source 取得は従来の `GITHUB_TOKEN` を使う。既定 off の更新を含め、prefix revision CAS により版修復と owner 保存を同一 D1 batch に結ぶ。
+sparse operator の 2 経路は既存 Worker secret と `GITHUB_TOKEN` ヘッダの完全一致で認証し、secret が未設定・空なら401。専用 token と Authorization bearer は受け入れない。GitHub source 取得は Worker の GitHub 読み取り token を使う（issue #309）。既定 off の更新を含め、prefix revision CAS により版修復と owner 保存を同一 D1 batch に結ぶ。
 # 明示的な文書一致コンテキスト (#281)
 
 legacy code/trigram prefix 証拠は、未準備と準備済み owner の両方に共通 scope を LIMIT 前に適用して保持する。独立した全文 code storage/index は追加しない。code strict arm を他 arm と同じ順位定数で統合し、一資料一票を維持する。全文 nat の位置がない code-only prefix 候補は `code_only_prefix` 理由で原文抜粋をせず既存本文を返す。coverage は先行 SELECT の観測値であり、後続候補 batch と同一 snapshot を保証しない。

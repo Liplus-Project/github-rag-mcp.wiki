@@ -145,6 +145,34 @@ echo "<github-token>" | wrangler secret put GITHUB_TOKEN
 echo "<webhook-secret>" | wrangler secret put GITHUB_WEBHOOK_SECRET
 ```
 
+`GITHUB_TOKEN` は管理 endpoint の認証に使う。次の GitHub App を設定するまでは、Worker が GitHub を読む token も兼ねる。
+
+### Worker の GitHub 読み取り用の GitHub App
+
+個人の token は、その人がアクセスを失うと使えなくなる。組織として GitHub を読むには、組織が所有する GitHub App のインストールトークンを使う。次の手順は人が行う。秘密鍵を chat、issue、commit、`[vars]` に置かない。
+
+1. 組織所有の App の設定画面で、4 章の読み取り権限があることと、組織に install 済みであることを確認する。
+2. `wrangler.toml` の `[vars]` に `GITHUB_APP_ID` と `GITHUB_APP_INSTALLATION_ID` を設定して deploy する。どちらも秘密ではない。リポジトリには Liplus-Project の deployment の値（App `liplus-rag-mcp-org`）が入っているので、自分の deployment では置き換える。installation ID は、install の設定画面の URL の末尾の数字。
+3. App の設定画面の **Private keys** で **Generate a private key** を押す。`.pem` ファイルがダウンロードされる。変換は要らない。
+4. リポジトリのルートで、そのファイルを Worker secret に登録する。対話入力は 1 行しか受け取らないので、ファイルを渡す。
+
+   ```bash
+   npx wrangler secret put GITHUB_APP_PRIVATE_KEY < path/to/downloaded.private-key.pem
+   ```
+
+   ```powershell
+   Get-Content -Raw path\to\downloaded.private-key.pem | npx wrangler secret put GITHUB_APP_PRIVATE_KEY
+   ```
+
+   最新の Worker version が deploy されていない間は `wrangler secret put` が拒否される。未マージのブランチのビルドでも起きる。先に main を deploy してから、もう一度実行する。
+
+5. ダウンロードしたファイルを削除する。
+6. `npx wrangler tail` で次の cron を見る。`GitHub App installation token unavailable` と `401` が出ず、watermark が進むことを確認する。
+
+登録した時点から、GitHub の読み取りはインストールトークンだけを使う。取得できないときは読み取りが失敗して理由がログに出る。`GITHUB_TOKEN` には切り替わらない。`GITHUB_TOKEN` に戻すには `npx wrangler secret delete GITHUB_APP_PRIVATE_KEY` を実行する。
+
+install で選ばれていない公開リポジトリが読めない場合（ログに 404 か 403）は、install の対象リポジトリに追加する。
+
 ## 6. Variable を設定
 
 `POLL_REPOS` に comma-separated list で repository を設定する。
@@ -320,7 +348,7 @@ POST /admin/backfill-wiki?repo=owner/repo
 - `orphansDeferred` は、その run で**到達しなかった**削除候補の数。削除枠と probe 枠のどちらかが尽きて打ち切った分にあたる。0 になるまで呼び続ける。到達した上で見送った候補は `orphansWithheld` の側に数えられる — 枠が分かれているので、見送りが削除枠を消費して後ろに並ぶ実削除を止めることはない（issue #197）
 - `fetches` は、その call の**先頭** page が予算より多くの候補を必要とした場合に限り `limit` を最大 3 超える。1 page の probe は最大 4 回（ファイル名候補 2 × `md` / `markdown`）で、途中で打ち切った probe は結果を観測したことにならないため、そのままでは cursor を進めないまま毎回同じ page を probe し直すことになる。そこで各 call の先頭 page だけ候補リストを試し切らせている。2 page 目以降は予算どおりに打ち切る（issue #192）
 - `failed` は、ファイル名 / 拡張子の候補が全て 404 を返したことを**観測できた** page の数。`inconclusive` は、probe が応答ではなく例外を投げたために不在を観測できなかった page の数（ネットワークエラー、または subrequest 枯渇）。両者は "all candidates 404" という同一の文言で報告されており、実在する page が「無い」と読めたのはそのためである（issue #248）。`inconclusive` が 0 でない場合、それは wiki についてではなく run についての信号であり、当該 page は次の周回で再試行される
-- `subrequests` はその call が消費した量で、subrequest を発行する各 call site で数えている。cron 経路ではこれを run 全体の取り分から差し引くので、深い wiki を持つ 1 つの repo が後続の repo を枯渇させることはない。この endpoint は独立した Worker invocation なので、値は観測用に返すだけで取り分の適用は受けない。単位は call site であって Cloudflare の課金単位ではない点に注意 — 余裕の指標として読む前に要件記述を参照すること
+- `subrequests` はその call が消費した量で、run 予算と同じ数え方（external と internal の合計。要件記述の「run 予算」を参照）。call ごとに独自の run 予算を持ち、収まらなくなった page の手前で cursor をその手前に置いて止まる。変更された page が多いと `limit` より少ない件数で終わることがあるので、続きは再度呼ぶ
 - `exhausted: true` は、その call の途中で invocation の subrequest が尽きたことを示す。walk はそこで cursor を動かさずに停止し、reap も省略されるので、確認できていない事実に基づいて failed や削除が記録されることはない。続きは再度呼べば進む。cron 経路ではこれが run 全体を終了させ、残りの repo は未接触で先送りされる（issue #248）
 - `orphansWithheld` は、削除候補に挙がったが content がまだ配信されていた（あるいは実在確認が結論を出せなかった）ため削除を見送った page 数。0 でない場合、`_pages` の scrape が**実際の wiki より少なく返っている**という意味。page 自体は無傷で守られており、調べるべきは列挙のほう。見送った page 名は worker のログに出る（issue #187）
 - カバレッジの確認は `search_docs` の `type = 'wiki_doc'` 行と `https://github.com/{repo}/wiki/_pages` の page 一覧を突き合わせる
@@ -451,7 +479,7 @@ POST /admin/backfill-issue-index?repo=owner/repo
 
 - まず `dry_run=true` で規模を測る。embedding 予算を使わず、走査した範囲（1 回あたり最大 5000 番）の `candidates` を返す
 - `done` が `true` になるまで `nextCursor` を渡して繰り返し呼ぶ。既定の `limit` なら 900 件欠けている repository で 60 回
-- 上の 2 つの修復と違い、この endpoint は **embed する**。しかも 1 候補あたりの取り込み fan-out が高価で、実測で 1 invocation の 1000 subrequest のうち約 40 を消費する（issue #216）。既定値はその実測に合わせてある — `15` は本番で `failed: 0` を実測した最大値、`25` は毎回最後の 1 件を落とし、`50` は `Too many subrequests by single Worker invocation` で呼び出し全体が失敗した。`20` を超える指定は拒否される
+- 上の 2 つの修復と違い、この endpoint は **embed する**。1 候補あたり、Workers Free の 1 invocation の external 50 のうち 2（GitHub の fetch と Workers AI の embed）を消費する（issue #216、issue #311）。既定値は実測に合わせてある — `15` は本番で `failed: 0` を実測した最大値、`25` は毎回最後の 1 件を落とし、`50` は `Too many subrequests by single Worker invocation` で呼び出し全体が失敗した。`20` を超える指定は拒否される
 - `limit` は厳密でなくてよい。**取り込みそこねた最初の候補の 1 つ手前で cursor を止める**ので、次の呼び出しはその番号から再開する（追い越さない）。`limit` が大きすぎたときの代償は 1 回分の無駄な呼び出しであって、取りこぼしではない
 - 何度実行しても安全。`search_docs` に行がある番号は fetch すらしないので、完了済みの sweep を再実行すると `candidates: 0` が返る。途中で失敗した呼び出しは同じ `cursor` から再開する
 - `absent` は GitHub が 404 を返す番号の数（削除された issue、transfer で repository の外に出た番号）。これらは以後の sweep でも候補に残り続けるので、完了した repository でも `candidates` が小さな非ゼロを返すことがある。これらで cursor は止めない — 誰が何回試しても取り込めない番号なので、そこで止めると retry の境界にならず sweep が永久に停止する
@@ -498,7 +526,11 @@ release の `published` event、metadata 同期、public 公開、prerelease の
 
 ### `GITHUB_TOKEN not configured`
 
-worker secret が未設定、または値が誤っている。
+GitHub を読むための worker secret（`GITHUB_APP_PRIVATE_KEY`、`GITHUB_TOKEN`）がどちらも未設定である。
+
+### `GitHub App installation token unavailable`
+
+`GITHUB_APP_PRIVATE_KEY` は登録済みだが、token を取得できなかった。行の残りが理由を示す。鍵が読めない、`GITHUB_APP_ID` / `GITHUB_APP_INSTALLATION_ID` がない、または GitHub の応答（401: 鍵がその App のものではないか削除済み、404: installation ID が違う、403: install が停止中）。
 
 ### `POLL_REPOS not configured`
 
@@ -506,7 +538,7 @@ plain-text variable が未設定である。
 
 ### GitHub API 401 / 403
 
-token が失効しているか、必要な scope が不足している。
+使用中の token が失効しているか、権限または対象リポジトリが足りない。`GITHUB_APP_PRIVATE_KEY` が登録済みなら App の install を、未登録なら `GITHUB_TOKEN` を確認する。
 
 ### OAuth callback fails
 
@@ -521,4 +553,4 @@ GitHub App の callback URL が worker 側 URL と完全一致していない。
 
 operator 経路と enable より先に migration 0009 を適用し（既定 off の ingest・検索は新 schema 不要）、準備中は `DOC_SPARSE_CONTEXT_ENABLED="false"` を保つ。認証済み `POST /admin/backfill-doc-sparse?repo=owner/repo&type=doc` は plan が既定。計画と Time Travel bookmark と復旧の影響対象を確認した後（2026-10-13 の full export は FTS/virtual table 未対応で失敗、restore 未実行）だけ `apply=true` を指定する。1 回は最大 10 資料・decoded source 1 MiB、返る `next_cursor` を `cursor` に渡し、競合・error を確認する。wiki は `type=wiki_doc` で別処理。`POST /admin/doc-sparse-stats?repo=owner/repo&type=doc` で索引済み prefix owner の coverage を観察する。[完全な契約](6-full-sparse-sources.ja.md)に予算と rollout 境界を固定している。embedding と検索応答は変わらない。
 
-この 2 経路には既存 Worker secret と同じ値を `GITHUB_TOKEN` ヘッダで送る。完全一致のみを受け入れ、secret が未設定・空なら401。専用 token と Authorization bearer は認証に使わない。追加の secret provision は不要。source 取得は従来の `GITHUB_TOKEN` を使い、既存 admin 経路は変えない。secret の値を設定ファイルや chat に置かない。
+この 2 経路には既存 Worker secret と同じ値を `GITHUB_TOKEN` ヘッダで送る。完全一致のみを受け入れ、secret が未設定・空なら401。専用 token と Authorization bearer は認証に使わない。追加の secret provision は不要。source 取得は Worker の GitHub 読み取り token（5 章）を使い、既存 admin 経路は変えない。secret の値を設定ファイルや chat に置かない。
