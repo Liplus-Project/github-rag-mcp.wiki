@@ -12,3 +12,4 @@
 - Matched Document Context: [[JA|7-matched-context.ja]]
 - Abstention Evaluation Freeze: [[JA|8-abstention-evaluation-freeze.ja]]
 - Abstention Reader Results: [[JA|9-abstention-reader-results.ja]]
+**判断構造**
