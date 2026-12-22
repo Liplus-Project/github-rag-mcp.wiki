@@ -184,7 +184,7 @@ external と internal の上限は Cloudflare の文書の値（[Workers limits]
 
 条件を 3 面それぞれに持たせず 1 つに揃えているのは、面ごとの条件が離れていくからである。releases 面は upsert cap だけを、docs 面は 2 本の cap だけを見ていたため、どちらも embed 失敗では ETag を更新してしまい retry が止まっていた（issue #211）。この一般形に最初に到達したのは issue / PR 面（issue #215）。*据え置き*の実装は releases / docs 面が「直前に保存した ETag を保持」、issue / PR 面が「何も保存しない」だが、この 2 つは等価である。保存済み ETag を送って 200 が返った run は、その surface が既にその ETag と異なることを証明しているので、次の request はどちらの形でも 200 になる。
 
-残りの取り込み surface がこの規則の外にあるのは、書き漏らしではなく構造上の理由である。comment poller は条件付き request を出さない（毎 run 直近の parent を歩き直す）。wiki poller の `etag` watermark 列が持っているのは HTTP ETag ではなく walk の cursor である。
+残りの取り込み surface がこの規則の外にあるのは、書き漏らしではなく構造上の理由である。comment poller は条件付き request を出さない（親を、watermark の `etag` 列に置いたカーソルから順に歩く）。wiki poller の `etag` watermark 列が持っているのは HTTP ETag ではなく walk の cursor である。
 
 issue / PR poller は `(lastPolledAt, now]` を `updated_at` 昇順で取得する。1 run あたり最大 `MAX_PAGES_PER_RUN` × 100 = 200 件を fetch し、そのうち embed するのは最大 `MAX_EMBEDDINGS_PER_RUN` = 50 件。この surface は commit diff と同じ watermark 不変条件に従う: **その run が retrieval surface に載せられなかった最も古い項目を watermark が追い越さない** — embedding 予算か run 予算で見送った項目と、embed に失敗した項目のどちらも対象。2 つの境界は別物として扱う。fetch がどこまで届いたか（poll 開始時刻、pagination が打ち切られた場合は最後に fetch した項目の `updated_at`）は上限にすぎず、取り込み境界がその下に watermark を留める。留める位置は境界の 1 秒手前で、GitHub の `since` filter が境界の項目自身を再び含むようにするため。
 
@@ -372,7 +372,7 @@ Durable Object + SQLite は次の structured record を保持する。
 - `search` の時系列 activity scan（query が空または省略された場合）
 - semantic search hit の enrichment
 
-**recency window.** `/recent*` 系 endpoint は、各 surface 自身の timestamp 列（`updated_at` / `published_at` / `commit_date`）に対する半開区間 `[since, until)` を新しい順・最大 `limit` 件で読む。両端とも SQL の条件である。`until` を返り値側で後置フィルタすると古い窓に到達できない——cap が先に最新側を取り、フィルタがそれを全部落とすため、数千行ある窓でも 0 件に見える（issue #194）。endpoint あたりの cap は subrequest / D1 読み取り予算の境界として維持するが、これは「窓を置き換える」ものではなく「窓の中を打ち切る」ものになった。
+**recency window.** `/recent*` 系 endpoint は、各 surface 自身の timestamp 列（`updated_at` / `published_at` / `commit_date`）に対する半開区間 `[since, until)` を新しい順・最大 `limit` 件で読む。同じ時刻の行は主キーの順に並べ、`after` で指した行の後ろから読み続けられる。両端とも SQL の条件である。`until` を返り値側で後置フィルタすると古い窓に到達できない——cap が先に最新側を取り、フィルタがそれを全部落とすため、数千行ある窓でも 0 件に見える（issue #194）。endpoint あたりの cap は subrequest / D1 読み取り予算の境界として維持するが、これは「窓を置き換える」ものではなく「窓の中を打ち切る」ものになった。
 
 ### 8. Graph Index（opt-in, D1 `doc_edges`）
 
@@ -381,13 +381,13 @@ Durable Object + SQLite は次の structured record を保持する。
 - **スキーマ**: `doc_edges(src_vector_id, dst_vector_id, repo, src_slug, dst_slug, edge_kind, updated_at)`（`migrations/0002_graph_edges.sql`）。src/dst は決定的 vector_id で、言及エッジは wiki の vector_id（`wikiDocVectorId`）、関係エッジは issue / PR の vector_id（`vectorId`）。2 つの由来が端点の方式を共有することはない。`edge_kind` は元から自由文字列の列なので、スキーマ変更は要らなかった。
 - **エッジ抽出**: wiki ページ index 時（`processAndUpsertWikiDoc`）、同 repo の既知 wiki slug が本文に出現したら A→B の "mention" エッジを生成（`src/graph.ts` の `indexWikiEdges`）。**決定的 slug-match（LLM 不要・ロスなし）**。dst は計算で求まるので未 index でも記録可（dangling 可）。
 - **関係エッジ（issue #305）**: Issue / PR 本文が embed されたとき（cron poller の `processIssues` と `issues` / `pull_request` webhook、どちらも `embedded: true` のとき）、`indexIssueEdges` がその item から出るエッジを今の本文の宣言で置き換える。対象範囲は `## Related Issues` 見出しから次の見出しまでで、コードフェンスの中は読まない。`- <relation>: <owner/repo>#<n> — ...` か `- <relation>: #<n> — ...` の形の行 1 つが 1 本のエッジになり、`edge_kind` は関係ラベルそのもの。読むラベルは `similar` / `previously-solved` / `failed-approach` / `supersedes` / `depends-on` の 5 つだけで、それ以外の語は関係ではないのでエッジを作らない。`#<n>` だけなら元の Issue と同じリポジトリとして扱い、大文字小文字だけ違うリポジトリ名は元の表記にそろえる。自分自身への参照は捨てる。主キーが (src, dst) なので、同じ相手を 2 行で書いたときは先の行の関係を残す。`src_slug` / `dst_slug` は `owner/repo#n`、行の `repo` は元の Issue のリポジトリ（相手が別リポジトリでも同じ）。抽出は文字列の照合だけで、LLM は使わない。本文の編集で行が変わったり消えたりすれば、同じ delete-then-insert で古いエッジが消える。メタデータだけの変更ではエッジに触れない。エッジの書き込みは wiki の言及エッジと同じく best-effort で、失敗はログに残すが取り込み自体は失敗にしない。
-- **traversal**: `queryNeighbors` が `WITH RECURSIVE`（標準 SQLite、拡張不要）で seed の 1–2 hop neighbor を無向に辿る。
+- **traversal**: `queryNeighbors` が `WITH RECURSIVE`（標準 SQLite、拡張不要）で seed の 1–2 hop neighbor を無向に辿る。seed は結果の行の vector ID に、コメント・レビューの行ごとにその Issue / PR の `vectorId(repo, number)` を足したもの（`graphSeeds`、issue #307）。関係エッジは item に付くので、コメントが最上位だとそれ以外ではどのエッジにも届かない。seed は足した item も含めて neighbor として返さず、その `graph_from` は `owner/repo#n`。
 - **retrieval 統合**: `search` の `graph_expand`（既定 false）/ `graph_hops`（既定 1）。true の時のみ、RRF 後の最終結果を seed に neighbor を辿り、関連 wiki ページと Issue / PR を **独立した軸**として返す — `results` とは別の `graph_results` 配列であり、`results` には混ぜない（issue #234）。**false の時は既存挙動と完全同一（回帰なし）で、`graph_results` フィールド自体が存在しない**。
 - **Issue / PR の行（issue #316）**: `graph_results` の Issue / PR の行は、`url` = `https://github.com/<owner/repo>/issues/<n>`（キーワード軸と同じ形）、`title` = IssueStore に保存されたタイトル（無ければ `owner/repo#n`。取得に失敗しても検索は失敗しない）、`graph_from` = seed の `owner/repo#n` を持つ。wiki の行は変わらない。
 - **経路の検証（issue #316）**: エッジは、辿った両側の索引済み node が向きを問わず一致するときだけ強化できる。`mention` は、両方の node がエッジの `repo` の wiki ページで、slug が両端と一致すること。関係ラベルのエッジは、両方の node が Issue / PR で、`owner/repo#n` が両端と一致し、src 側の node がエッジの `repo` にあること。dst は別リポジトリでもよい。それ以外の種類や不一致があれば、その経路全体を除外する。2 つの由来は強度キー `[repo, src_slug, dst_slug, edge_kind]` を共有するが、`edge_kind` の値が重ならないので衝突しない。
 - **軸の分離（issue #234）**: 関係性軸には関連度スコアが無い。`doc_edges` にエッジ重みは無く、走査は hop 順のみだからである。単一順位へ融合するには共通尺度が要るため、以前は `score: 0` を付けて `results` の末尾に置いていた。消費側からはそれが「ランカーが 0 と評価した候補」と区別できず、結果として関係性由来の候補は順位競争に参加できなかった。対処はスコアの新設ではなく融合の停止である。独立した配列の中では `graph_hop` 昇順が軸内順序として十分に意味を持つ（1 hop は 2 hop より近い）ので、共通尺度は不要になる。この軸の要素は識別情報と `graph_hop` / `graph_from` を持ち、スコア系フィールドは**持たない** — スコアが無いことは 0 点ではない。`count` はキーワード軸の件数、`graph_neighbors` は関係性軸の件数を数える。消費側の triage 指針は tool description に明記する — 両軸に出現＝独立した二経路の一致で最優先、キーワードのみ＝語の一致、関係性のみ＝語彙は一致しないが構造的に近い。一般化すると、**単一の融合済みランキングには軸ごとの健全性を報告する場所が無い**。日本語句クエリで sparse 側が候補ゼロになる事象（#180）が `fusion` を単一ランカーに切り替えて初めて検出されたのと同じ性質である。
 - **delete fan-out**: wiki ページ削除時と、`issues` / `pull_request` webhook の `deleted` 配信時（issue #305）に `deleteEdgesForVector`（当該 vector を端点に持つエッジを両方向とも除去。自分から出るエッジと、他の item から自分へ向くエッジ）。repository docs 側の削除はこれを呼ばない — doc vector ID はここの端点になりえないため（issue #203）。
-- **backfill**: `POST /admin/backfill-edges?repo=owner/repo`（GITHUB_TOKEN ヘッダ）。既存 index 済み wiki の content から一括抽出（GitHub 再取得不要）。関係エッジはこの対象外で、issue #305 より前に index された Issue / PR は次に本文が変わったときにエッジが入る。
+- **backfill**: `POST /admin/backfill-edges?repo=owner/repo`（GITHUB_TOKEN ヘッダ）。既存 index 済み wiki の content から一括抽出（GitHub 再取得不要）。`kind=issue` を付けると（issue #307）、保存済みの Issue / PR 本文から関係エッジを作り直す。1 回の呼び出しで `rowid` カーソルの 1 バッチ（`cursor`・`limit`、`nextCursor`・`done` を返す）を処理するので、issue #305 より前に index された Issue / PR も本文の変更を待たずにエッジが入る。保存されたテキストは `title + "\n\n" + body` で、最初の空行の後を本文として読む。保存テキストが埋め込み入力の上限に達した item は飛ばす（`truncatedSkipped`）。切れた部分に節があると、delete-then-insert が本文全体から書かれたエッジを消すため。
 - **評価**: 本番 ship 後の実運用観測（judgment-learning が関連判断を拾えるか）。offline eval harness は作らない。
 
 ## Retrieval Model
@@ -536,15 +536,16 @@ Parameters:
 - `top_k` optional
 - `fusion` optional — `rrf` (default) / `dense_only` / `sparse_only`
 - `rerank` optional — `true` (default) / `false`
-- `sort` optional — `relevance` / `updated_desc` / `created_desc`（省略時は search mode で `relevance`、scan mode で `updated_desc`）
+- `sort` optional — `relevance` / `updated_desc` / `created_desc`（省略時は search mode で `relevance`、scan mode で `updated_desc`）。空でない `query` があるときの `created_desc` は更新時刻で並ぶ
 - `include_content` optional — doc / wiki_doc の live 本文を inline（既定 false）
 - `since` / `until` optional — 半開区間 `[since, until)` の時間窓
+- `cursor` optional — scan mode で、前の応答の `next_cursor`。次のページを読む
 - `vector_ids` optional — 保存済み本文の取得。下記参照
 
 Returns:
 
 - repository、type、state、labels、milestone、assignees、URL、RRF fused score を含む ranked match
-- 全 result（および `same_entity.others` の各要素）に `vector_id` — その行の索引キーであり、`vector_ids` が取る取っ手
+- search mode の全 result（および `same_entity.others` の各要素）に `vector_id` — その行の索引キーであり、`vector_ids` が取る取っ手。scan mode の行は持たない
 - 追加 debug フィールド: `dense_score`、`sparse_score`、`dense_rank`、`sparse_rank`、`rerank_score`（rerank 無効時または fallback 時は null）
 - 同一実体の他の行を吸収した結果には `same_entity`（Entity Aggregation 参照）。`top_k` は行数ではなく実体数で数える
 - top-level metadata: `fusion`、`dense_candidates`、`sparse_candidates`、`rerank_requested`、`rerank_applied`、`filters_unmatched`
@@ -562,7 +563,7 @@ Returns:
 
 scan mode は候補行がゼロで取得元がすべて完了した場合だけ `repo` の存在を確認する。時間・type・path 等の条件を外し、structured store の全8テーブルを確認し、`search_docs` は使わない。窓外や別 type にだけ存在する repo は `filters_unmatched: []` となる。プローブ失敗や不正な応答では不一致を追加しない。scan mode で `path_prefix` の不一致は検出しない。
 
-scan mode は top-level に `truncated` を追加する。窓が応答に載せた以上の行を持つとき true になる（endpoint が cap 一杯まで返した、または merge 後の件数が `top_k` を超えた）。これが「該当なし」と「読み切れていない」を呼び出し側に区別させる: 返った最古の行の時刻を次の `until` にして遡ればよい。両者を区別できない欠損調査ツールは、存在しない欠損を報告し実在する取り込みを見落とす——#178 の再検証で 1 日に 2 度踏んだ誤りがこれである。
+scan mode も同じ実体の行を 1 件に畳み、`top_k` を実体数で数える。top-level には `truncated` と `next_cursor` を追加する。`truncated` は、窓が応答に載せた以上の行を持つとき true になる（endpoint が cap 一杯まで返した、merge 後の行が 1 ページで畳む `min(top_k * 5, 100)` 行で切れた、または merge 後の実体数が `top_k` を超えた）。これが「該当なし」と「読み切れていない」を呼び出し側に区別させる: 同じ条件に、`next_cursor` を `cursor` として足し、`null` になるまで遡ればよい（`created_desc` では遡れず、常に `null`）。取得元の 1 つを読めなかった応答は `incomplete: true` と `next_cursor: null` になるので、同じ呼び出しをやり直す。両者を区別できない欠損調査ツールは、存在しない欠損を報告し実在する取り込みを見落とす——#178 の再検証で 1 日に 2 度踏んだ誤りがこれである。
 
 **保存済み本文の取得（`vector_ids`）.** 先行する結果が持つ `vector_id` を渡すと、索引がその行について既に保持している本文を返す。対象は索引済みの全 type——`issue` / `pull_request` / `issue_comment` / `pr_review` / `pr_review_comment` / `release` / `diff` / `doc` / `wiki_doc`。従来は `doc` と `wiki_doc` にしか本文を返す経路が無く、`search` であたりを付けたあと本文を読むには `gh` や grep での一往復が必要だった。本文は D1 から読む。GitHub API を新たに叩かず、subrequest も増えない。
 
@@ -778,7 +779,7 @@ retrieval system はそれらを index する。source of truth を置き換え�
 - webhook update はできるだけ早く反映する
 - cron は drift を解消する
 - embedding failure は次回 retry 可能でなければならない
-- delete された issue / PR / release / doc は semantic index（Vectorize）と sparse index（D1 FTS5）の両方から削除する
+- delete された issue / PR / release / doc は semantic index（Vectorize）・sparse index（D1 FTS5）・structured store から削除する
 - commit diff は append-only なので delete 経路対象外
 
 ## Current Deployment Assumptions
@@ -837,9 +838,9 @@ Issue #263 の調査で再現した issue_comment.deleted の部分削除: Vecto
 
 `docs/` 直下の `*.md` は GitHub Wiki へ同じ名前でそのまま写され、wiki は `docs/` の鏡になる。`docs/requirements/` の文書は、`docs/wiki/pages.tsv` に書いた名前（`requirements-<ファイル名>`）で写される。wiki のサイドバーの上側は `docs/wiki/_Sidebar-head.md` から写し、既存 Feedback Memory EN/JA ページと入れ子のすべてのページを参照して、release 後の Wiki navigation に含める。入れ子の文書から出るリンクと入れ子の文書へ向かうリンクは、wiki からも辿れるよう `https://github.com/Liplus-Project/github-rag-mcp/blob/main/...` の絶対 URL で書く。入れ子の文書を足す・名前を変える・消すときは、同じ PR で `pages.tsv` と `_Sidebar-head.md` を合わせる。
 
-## リリース metadata の一致（Issue #261）
+## リリース metadata の一致と公開（Issue #261、#336）
 
-両 CD packaging job は bridge package、lock root、MCP Bundle manifest、MCP registry の npm version を同じ検証済み release tag から同期し、pack / publish 前に一致を assert する。依存版、schema、runtime 条件、Worker の挙動を保持する。対象 field と検証 command は [版数と公開成果物](installation.ja.md#versioning-and-published-artifacts) に定義する。commit 済み版は placeholder のままとする。npm 公開 job は job 単位の `contents: read` / `id-token: write` と対応する固定版 npm CLI により Trusted Publishing（OIDC）を使い、npm token 公開経路を持たない。[npm 公開認証](installation.ja.md#npm-publishing-authentication) に publisher identity と検証境界を定義する。
+bridge package、lock root、MCP Bundle manifest、MCP registry の npm version は、リリース前の PR で一緒に commit し、どのコミットでも一致していなければならない。CI は pack の前にその一致を確かめ、release tag は commit した版と一致しなければならない。公開のときに版を書き込まず、作り直さない。リリースが配り npm が受け取るのは、候補コミットの CI が作り、受入テストで SHA-256 を照らした MCP Bundle と npm tarball である。依存版、schema、runtime 条件、Worker の挙動を保持する。対象 field と command は [版数と公開成果物](installation.ja.md#versioning-and-published-artifacts) に、CI の artifact、受入の記録のキー、公開のワークフローは [release-packaging](https://github.com/Liplus-Project/github-rag-mcp/blob/main/docs/requirements/release-packaging.ja.md) に定義する。npm 公開は `cd.yml` から、対応する固定版 npm CLI により Trusted Publishing（OIDC）を使い、npm token 公開経路を持たない。[npm 公開認証](installation.ja.md#npm-publishing-authentication) に publisher identity と検証境界を定義する。
 
 ### Offline document-tail comparison (#279)
 
